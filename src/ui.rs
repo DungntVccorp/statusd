@@ -316,7 +316,7 @@ impl Ui {
     /// The suggested words that fit in their row.
     fn offer_cells(&self) -> Vec<(usize, Rect)> {
         let Some(f) = &self.font else { return Vec::new() };
-        let (y, h) = if self.on_cli() { (cli::OFFERS_Y, cli::KEYS_Y - cli::OFFERS_Y) } else { (OFFERS_Y, OFFERS_H) };
+        let (y, h) = if self.on_cli() { (cli::OFFERS_Y, cli::OFFERS_H) } else { (OFFERS_Y, OFFERS_H) };
         if self.on_cli() && !self.cli.typing {
             return Vec::new();
         }
@@ -360,7 +360,7 @@ impl Ui {
                 let held = std::mem::replace(&mut self.held, Target::Nothing);
                 self.repeat = None;
                 let (fx, fy, _) = self.from.take()?;
-                let top = if self.on_cli() { cli::OFFERS_Y - 76.0 } else { KEYS_Y };
+                let top = if self.on_cli() { cli::OFFERS_Y } else { KEYS_Y };
                 let slid = fy >= top && !matches!(held, Target::Chat(_) | Target::Claude | Target::Terminal) && (x - fx).hypot(y - fy) < SLIDE;
                 if held != Target::Nothing && (slid || held == self.target(x, y)) {
                     return self.press(held);
@@ -1057,7 +1057,7 @@ mod tests {
             assert_eq!(u.target(550.0, 40.0), Target::Zoom(false));
             assert_eq!(u.target(650.0, 40.0), Target::Zoom(true));
             assert_eq!(u.target(360.0, 400.0), Target::Terminal);
-            let y = if typing { 760.0 } else { 1242.0 };
+            let y = if typing { 826.0 } else { 1242.0 };
             assert_eq!(u.target(40.0, y), Target::Special(cli::Key::Esc));
             assert_eq!(u.target(620.0, y), Target::Special(cli::Key::Right));
             assert_eq!(u.target(700.0, y), Target::Special(cli::Key::Mic));
@@ -1077,9 +1077,9 @@ mod tests {
         u.touch(Touch::Move(300.0, 500.0));
         u.touch(Touch::Up(300.0, 500.0));
         assert!(u.cli.typing);
-        u.touch(Touch::Down(500.0, 760.0));
+        u.touch(Touch::Down(500.0, 826.0));
         assert!(u.repeating());
-        u.touch(Touch::Up(500.0, 760.0));
+        u.touch(Touch::Up(500.0, 826.0));
         assert!(!u.repeating());
         u.reset();
         assert!(u.on_status());

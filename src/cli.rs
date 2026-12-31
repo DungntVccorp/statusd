@@ -32,10 +32,12 @@ const START: &str = "/opt/work/start_claude.command";
 const CELLS: [usize; 6] = [12, 13, 15, 16, 18, 20]; // cell widths: 60, 55, 48, 45, 40, 36 columns
 const TOP: f32 = 92.0; // below the header
 const ROW_H: f32 = 76.0; // Esc, Tab, ...
-const OFFERS_H: f32 = 66.0;
+pub const OFFERS_H: f32 = 66.0;
 pub const KEY_H: f32 = 104.0;
 pub const KEYS_Y: f32 = H - 4.0 * KEY_H;
-pub const OFFERS_Y: f32 = KEYS_Y - OFFERS_H;
+// From the top: the terminal, the suggested words, the row with Esc, the keys. The row sits on the keys, with no
+// gap when nothing is suggested.
+pub const OFFERS_Y: f32 = KEYS_Y - ROW_H - OFFERS_H;
 pub const SMALLER: Rect = (500.0, 8.0, 100.0, 76.0);
 pub const LARGER: Rect = (608.0, 8.0, 100.0, 76.0);
 
@@ -435,9 +437,14 @@ impl Cli {
         }
     }
 
-    /// The bottom of the terminal, the top of the row with Esc.
+    /// The bottom of the terminal.
     fn bottom(&self) -> f32 {
-        if self.typing { OFFERS_Y - ROW_H } else { H - ROW_H }
+        if self.typing { OFFERS_Y } else { H - ROW_H }
+    }
+
+    /// The top of the row with Esc: on the keys, or at the bottom of the screen without them.
+    fn row_y(&self) -> f32 {
+        if self.typing { KEYS_Y - ROW_H } else { H - ROW_H }
     }
 
     /// Columns and rows that fit.
@@ -697,7 +704,7 @@ impl Cli {
     }
 
     fn key_cells(&self) -> impl Iterator<Item = (Key, &'static str, Rect)> {
-        let (y, w) = (self.bottom(), W / KEYS.len() as f32);
+        let (y, w) = (self.row_y(), W / KEYS.len() as f32);
         KEYS.into_iter().enumerate().map(move |(i, k)| (k.0, k.1, (i as f32 * w, y, w, ROW_H)))
     }
 
