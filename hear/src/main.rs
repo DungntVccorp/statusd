@@ -1,5 +1,5 @@
 //! hear: Vietnamese speech to text on the phone itself, with tinyasr (https://github.com/dkaraush/tinyasr).
-//! It records from the default microphone (arecord of alsa-utils) until its stdin closes, or LONGEST, and says on stdout, a line each:
+//! It records from the first microphone ALSA has, or HEAR_MIC (arecord of alsa-utils), until its stdin closes, or LONGEST, and says on stdout, a line each:
 //!   level N      0 to 9, how loud it is, ten times a second
 //!   text WORDS   what was said up to a pause; it comes while the user goes on speaking
 //!   end          the recording is over, the rest is being recognized
@@ -124,13 +124,26 @@ fn recognize(m: &Models, piece: &[f32]) -> Result<String, String> {
     Ok(s.trim().into())
 }
 
+/// The device of `/proc/asound/pcm` that records, as "plughw:CARD,DEVICE": the microphone may be a card of its own
+/// (the iPhone 6: card 1, 48 kHz stereo) while "default" is the loudspeaker. plug turns its sound into 16 kHz mono.
+fn capture(pcm: &str) -> Option<String> {
+    let id = pcm.lines().find(|l| l.contains("capture"))?.split(':').next()?;
+    let (card, device) = id.split_once('-')?;
+    Some(format!("plughw:{},{}", card.trim().parse::<u32>().ok()?, device.trim().parse::<u32>().ok()?))
+}
+
+/// HEAR_MIC names it; else the first device that records; else ALSA's default.
+fn microphone() -> String {
+    std::env::var("HEAR_MIC").ok().or_else(|| capture(&fs::read_to_string("/proc/asound/pcm").ok()?)).unwrap_or("default".into())
+}
+
 fn run() -> Result<(), String> {
     let (to, heard) = mpsc::channel();
     if let Some(file) = std::env::args().nth(1) {
         let _ = to.send(samples(&fs::read(&file).map_err(|e| format!("{file}: {e}"))?));
         drop(to); // nothing more comes
     } else {
-        let mut mic = Command::new("arecord").args(["-q", "-D", "default", "-c1", "-r16000", "-fS16_LE", "-traw"])
+        let mut mic = Command::new("arecord").args(["-q", "-D", &microphone(), "-c1", "-r16000", "-fS16_LE", "-traw"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("arecord: {e}"))?;
         let from = mic.stdout.take().ok_or("arecord")?;
         thread::spawn(move || listen(from, to));
@@ -224,6 +237,14 @@ mod tests {
         assert_eq!(fit("Đường này?", true, true), "đường này?");
         assert_eq!(fit("AI", true, false), "AI");
         assert_eq!((fit("", true, true), fit("À", true, false)), ("".into(), "à".into()));
+    }
+
+    #[test]
+    fn the_card_that_records() {
+        let pcm = "00-00: CS35L19 cs35l19-hifi-0 :  : playback 1\n01-00: CS42L67 cs42l67-hifi-0 :  : capture 1\n";
+        assert_eq!(capture(pcm), Some("plughw:1,0".into()));
+        assert_eq!(capture("00-03: a : b : playback 1 : capture 1\n"), Some("plughw:0,3".into()));
+        assert_eq!(capture("00-00: a : b : playback 1\n"), None);
     }
 
     #[test]
