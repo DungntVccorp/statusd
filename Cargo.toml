@@ -1,11 +1,28 @@
 [package]
 name = "statusd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+license = "GPL-3.0-or-later" # because of ngosen-bamboo
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dependencies]
+ab_glyph = "0.2"
+# The terminal of the Claude Code page (Apache-2.0)
+alacritty_terminal = "0.26"
+# The Vietnamese typing core of Ngó Sen
+ngosen-bamboo = { git = "https://github.com/ngosen/ngosen", rev = "644bd81247ac061d266f2b3eec988d3f783fac91" }
+# A Wi-Fi password to its key: this wpa_passphrase wants a terminal to read the password from
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+serde_json = "1"
+sha2 = "0.10"
+
+# The word tables take long to load without this
+[profile.dev.package."*"]
+opt-level = 1

@@ -1,5 +1,5 @@
 #!/sbin/openrc-run
-description="Status page on the screen: time, network, CPU, RAM, disk, battery"
+description="Status page on the screen, with Wi-Fi settings and Claude Code behind a PIN"
 command="/usr/local/sbin/statusd"
 command_background=true
 pidfile="/run/statusd.pid"
@@ -9,5 +9,8 @@ depend() { after orchard-platform orchard-splash wifi; }
 start_pre() {
     # After boot the panel still scans out the boot splash; one blank/unblank switches it to fb0.
     echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null; sleep 1; echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+    # The PIN, the zoom and the learned words; and where Claude Code's hook, run by its user, says that it asks.
+    mkdir -p /var/lib/statusd /run/statusd
+    chown "$(stat -c %U /opt/work 2>/dev/null || echo root)" /run/statusd
     return 0
 }

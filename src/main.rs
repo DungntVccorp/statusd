@@ -1,18 +1,47 @@
 //! statusd: draws a status page (time, IP, Wi-Fi, CPU, RAM, disk, battery) on the iPhone 6 screen.
 //!
-//! The system has no text console, so text goes straight into /dev/fb0 with a built-in 5x7 font.
+//! The Wi-Fi settings, the keyboard and the Claude Code page come from the VNPT Lotus S3 port of this program
+//! (pmaports, device/testing/lotuss3-statusd), brought back here. The pages are laid out for 720x1280; the
+//! iPhone 6 panel (750x1334 XRGB8888) shows them in its middle. The system has no text console, so text goes
+//! straight into /dev/fb0; the status page uses a built-in 5x7 font.
 //! It redraws every EVERY seconds, and only while the backlight is on (display on/off, Power key),
-//! and turns the screen off OFF_AFTER (60) seconds after it came on: statusd --off-after N, 0 never.
+//! and turns the screen off OFF_AFTER (60) seconds after it came on or was last touched: statusd --off-after N, 0 never.
 //! Runs as the statusd service: rc-service statusd stop|start. Upper case only.
-//! Build on the Mac: cargo build --release (static aarch64 musl binary, std only).
+//! Build on another computer: cargo build --release (static aarch64 musl binary).
+//!
+//! The gear (top right) opens the settings: ui.rs has the pages, wifi.rs talks to wpa_supplicant.
+//! The button at the bottom opens Claude Code behind a PIN: cli.rs has the page, pty.rs runs it, pin.rs the PIN.
+//! Claude Code runs as the user who installed it, through /opt/work/start_claude.command (STATUSD_CLAUDE names another program).
+//! hear.rs lets the user talk to it: a program of its own, hear/, turns speech into text. It needs a microphone,
+//! which this phone does not have under Linux yet (no sound card): until then the key only says so.
+//! The older chat page (chat.rs, claude.rs) opens instead with STATUSD_CHAT=1.
+//! ime.rs types Vietnamese, with the core of Ngó Sen (https://github.com/ngosen/ngosen), GPL-3.0-or-later,
+//! which makes the whole program GPL-3.0-or-later. statusd --type types stdin as Telex, to see what comes out.
+//! statusd --connect SSID does the same from a shell, with the password (or 64 digit key) on stdin.
+
+mod chat;
+mod claude;
+mod cli;
+mod hear;
+mod ime;
+mod pin;
+mod pty;
+mod touch;
+mod ui;
+mod wifi;
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::process::Command;
-use std::thread::sleep;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use touch::Touch;
 
 const EVERY: u64 = 5;
+const CHAT_OFF_AFTER: Duration = Duration::from_secs(5 * 60); // the same on the Claude page, at least
+const REDRAW: Duration = Duration::from_millis(120); // while text streams in, at most this often
+const ECHO: Duration = Duration::from_millis(30); // the same while keys are typed
 const OFF_AFTER: u64 = 60; // seconds the screen stays on, unless --off-after says otherwise
 const FB: &str = "/dev/fb0";
 const S: &str = "/sys/class/graphics/fb0/";
@@ -64,6 +93,7 @@ fn px(c: Rgb) -> [u8; 4] {
     [c.2, c.1, c.0, 255] // XRGB8888, little endian
 }
 
+/// What is drawn: ui::W x ui::H pixels, whatever the panel has.
 struct Screen {
     w: usize,
     h: usize,
@@ -71,23 +101,39 @@ struct Screen {
     buf: Vec<u8>,
 }
 
+/// The panel itself, and where the drawing sits on it: in the middle, the rest stays in the background colour.
+struct Panel {
+    w: usize,
+    h: usize,
+    stride: usize,
+    x: usize,
+    y: usize,
+    out: std::sync::Mutex<Vec<u8>>,
+}
+
+static PANEL: std::sync::OnceLock<Panel> = std::sync::OnceLock::new();
+
 impl Screen {
     fn new() -> Screen {
         let size = rd(&format!("{S}virtual_size"));
         let mut it = size.split(',').map(|v| v.parse().unwrap_or(0));
-        let w = it.next().filter(|&v| v > 0).unwrap_or(750);
-        let h = it.next().filter(|&v| v > 0).unwrap_or(1334);
-        let stride = rd(&format!("{S}stride")).parse().unwrap_or(w * 4);
-        Screen { w, h, stride, buf: vec![0; stride * h] }
+        let pw = it.next().filter(|&v| v > 0).unwrap_or(750);
+        let ph = it.next().filter(|&v| v > 0).unwrap_or(1334);
+        let stride = rd(&format!("{S}stride")).parse().unwrap_or(pw * 4);
+        let (w, h) = (pw.min(ui::W as usize), ph.min(ui::H as usize));
+        let out = px(BG).repeat(stride / 4 * ph);
+        let _ = PANEL.set(Panel { w: pw, h: ph, stride, x: (pw - w) / 2, y: (ph - h) / 2, out: out.into() });
+        Screen { w, h, stride: w * 4, buf: vec![0; w * 4 * h] }
     }
 
     fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
-        let p = px(c);
+        if x >= self.w {
+            return;
+        }
+        let line = px(c).repeat((x + w).min(self.w).saturating_sub(x)); // whole lines: pixel by pixel is slow
         for yy in y..(y + h).min(self.h) {
-            let row = yy * self.stride;
-            for xx in x..(x + w).min(self.w) {
-                self.buf[row + xx * 4..row + xx * 4 + 4].copy_from_slice(&p);
-            }
+            let at = yy * self.stride + x * 4;
+            self.buf[at..at + line.len()].copy_from_slice(&line);
         }
     }
 
@@ -119,7 +165,14 @@ impl Screen {
     }
 
     fn show(&self) -> std::io::Result<()> {
-        fs::OpenOptions::new().write(true).open(FB)?.write_all_at(&self.buf, 0)
+        let Some(p) = PANEL.get() else { return Ok(()) };
+        let mut out = p.out.lock().unwrap();
+        let n = self.w * 4;
+        for y in 0..self.h {
+            let at = (p.y + y) * p.stride + p.x * 4;
+            out[at..at + n].copy_from_slice(&self.buf[y * self.stride..y * self.stride + n]);
+        }
+        fs::OpenOptions::new().write(true).open(FB)?.write_all_at(&out, 0)
     }
 }
 
@@ -163,6 +216,16 @@ fn lan_ip(ifname: &str) -> String {
         .filter_map(|l| l.split_whitespace().next())
         .find(|a| a.ends_with("/32")).map(|a| a.trim_end_matches("/32").to_string())
         .unwrap_or_else(|| "-".into())
+}
+
+/// The USB link address: the /30 one (172.16.42.1), not the LAN address usbnet adds.
+fn usb_ip(ifname: &str) -> String {
+    let out = Command::new("/sbin/ip").args(["-4", "addr", "show", ifname]).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    text.lines().filter_map(|l| l.trim().strip_prefix("inet "))
+        .filter_map(|l| l.split_whitespace().next())
+        .find(|a| a.ends_with("/30")).map(|a| a.trim_end_matches("/30").to_string())
+        .unwrap_or_else(|| ip_of(ifname))
 }
 
 fn disk_gb() -> (f64, f64) {
@@ -230,20 +293,11 @@ fn meminfo() -> (i64, i64) {
     (total, avail)
 }
 
-fn usb_port() -> String {
-    let log = fs::read_to_string("/var/log/chargectl.log").unwrap_or_default();
-    log.lines().last().and_then(|l| l.rsplit("usb=").next().filter(|_| l.contains("usb=")))
-        .unwrap_or("-").to_uppercase()
-}
-
-fn backlight() -> String {
-    fs::read_dir("/sys/class/backlight").ok()
-        .and_then(|mut d| d.next()).and_then(|e| e.ok())
-        .map(|e| e.path().to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-fn screen_on(bl: &str) -> bool {
-    rd(&format!("{bl}/bl_power")) == "0" && rd(&format!("{bl}/brightness")) != "0"
+/// The MaxPower chargectl asks the USB host for, from the last line of its log.
+fn usb_ask() -> Option<String> {
+    let log = fs::read_to_string("/var/log/chargectl.log").ok()?;
+    let l = log.lines().last()?;
+    Some(l.rsplit_once("usb=")?.1.split_whitespace().next()?.to_string())
 }
 
 fn charger_temp() -> Option<f64> {
@@ -256,12 +310,23 @@ fn charger_temp() -> Option<f64> {
     None
 }
 
+fn backlight() -> String {
+    fs::read_dir("/sys/class/backlight").ok()
+        .and_then(|mut d| d.next()).and_then(|e| e.ok())
+        .map(|e| e.path().to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn screen_on(bl: &str) -> bool {
+    rd(&format!("{bl}/bl_power")) == "0" && rd(&format!("{bl}/brightness")) != "0"
+}
+
 const X: usize = 30;
 const VX: usize = X + 6 * 4 * 9; // value column
 const L: usize = 46; // line height
 
-fn draw(sc: &mut Screen, cpu: &mut Cpu) -> std::io::Result<()> {
+fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &ui::Ui) -> std::io::Result<()> {
     sc.clear();
+    ui.draw_buttons(sc);
     let mut y = 40;
     let line = |sc: &mut Screen, y: &mut usize, label: &str, value: &str, c: Rgb| {
         sc.text(X, *y, label, GREY, 4);
@@ -284,7 +349,7 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu) -> std::io::Result<()> {
     line(sc, &mut y, "LINK", if usb_up { "USB VIA HOST" } else { "USB DOWN" },
         if usb_up { GREEN } else { RED });
     line(sc, &mut y, "LAN IP", &lan_ip("usb0"), WHITE);
-    line(sc, &mut y, "USB IP", &ip_of("usb0"), GREY);
+    line(sc, &mut y, "USB IP", &usb_ip("usb0"), GREY);
     if fs::metadata("/sys/class/net/wlan0").is_ok() {
         let (ssid, sig) = wifi_link();
         let ssid: String = ssid.chars().take(17).collect();
@@ -301,7 +366,14 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu) -> std::io::Result<()> {
     let busy = cpu.busy();
     let mhz = num("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000;
     let hot = if busy > 0.7 { YELLOW } else { GREEN };
-    line(sc, &mut y, "CPU", &format!("{:3.0}%  {} MHZ", busy * 100.0, mhz), WHITE);
+    // /sys/devices/system/cpu/online is a list like "0" or "0-3,5": count the cores in it
+    let cores: usize = rd("/sys/devices/system/cpu/online").split(',').filter(|r| !r.is_empty())
+        .map(|r| match r.split_once('-') {
+            Some((x, y)) => y.parse::<usize>().unwrap_or(0) + 1 - x.parse::<usize>().unwrap_or(0),
+            None => 1,
+        }).sum();
+    let freq = if mhz > 0 { format!(" {mhz} MHZ") } else { String::new() };
+    line(sc, &mut y, "CPU", &format!("{:3.0}% {cores}C{freq}", busy * 100.0), WHITE); // 19 letters fit
     sc.bar(X, y - 6, 690, 10, busy, hot);
     y += 18;
     let load: Vec<String> = rd("/proc/loadavg").split_whitespace().take(3).map(String::from).collect();
@@ -312,13 +384,14 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu) -> std::io::Result<()> {
     y += 18;
     let (dt, df) = disk_gb();
     line(sc, &mut y, "DISK", &format!("{:.1} / {:.1} GB", dt - df, dt), WHITE);
-    if let Some(t) = charger_temp() {
-        line(sc, &mut y, "CHARGER", &format!("{t:.1} C"), WHITE);
-    }
     y += 14;
 
     sc.text(X, y, "BATTERY", BLUE, 4);
     y += L;
+    if fs::metadata(BAT).is_err() {
+        line(sc, &mut y, "STATE", "NO DRIVER YET", YELLOW);
+        return sc.show();
+    }
     let cap = num(&format!("{BAT}capacity"));
     let c = if cap <= 20 { RED } else if cap <= 40 { YELLOW } else { GREEN };
     line(sc, &mut y, "LEVEL", &format!("{}%  {}", cap, rd(&format!("{BAT}status"))), c);
@@ -326,49 +399,211 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu) -> std::io::Result<()> {
     y += 22;
     let temp = num(&format!("{BAT}temp")) as f64 / 10.0;
     let tc = if temp >= 45.0 { RED } else if temp >= 40.0 { YELLOW } else { WHITE };
-    line(sc, &mut y, "TEMP", &format!("{temp:.1} C"), tc);
+    let chg = charger_temp().map(|t| format!("  CHG {t:.0} C")).unwrap_or_default(); // the SN2400 charger
+    line(sc, &mut y, "TEMP", &format!("{temp:.1} C{chg}"), tc);
     line(sc, &mut y, "VOLT", &format!("{:.2} V", num(&format!("{BAT}voltage_now")) as f64 / 1e6), WHITE);
-    line(sc, &mut y, "CURRENT", &format!("{} MA", num(&format!("{BAT}current_now")) / 1000), WHITE);
-    line(sc, &mut y, "HEALTH", &format!("{}  {} CYCLES", rd(&format!("{BAT}health")),
-        rd(&format!("{BAT}cycle_count"))), WHITE);
-    line(sc, &mut y, "USB ASK", &usb_port(), WHITE); // MaxPower chargectl asks the host for
+    if fs::metadata(format!("{BAT}current_now")).is_ok() {
+        let ask = usb_ask().map(|a| format!("  ASK {a}")).unwrap_or_default(); // what chargectl asks the host for
+        line(sc, &mut y, "CURRENT", &format!("{} MA{ask}", num(&format!("{BAT}current_now")) / 1000), WHITE);
+    }
+    let cycles = rd(&format!("{BAT}cycle_count"));
+    let cycles = if cycles.is_empty() { cycles } else { format!("  {cycles} CYCLES") };
+    line(sc, &mut y, "HEALTH", &format!("{}{cycles}", rd(&format!("{BAT}health"))), WHITE);
+    let (lo, hi) = (rd(&format!("{BAT}charge_control_start_threshold")),
+        rd(&format!("{BAT}charge_control_end_threshold")));
+    if !lo.is_empty() {
+        line(sc, &mut y, "KEEP", &format!("{lo}% - {hi}%"), WHITE); // the charger driver's band
+    }
     sc.show()
 }
 
+enum Msg {
+    Touch(Touch),
+    Wifi(wifi::Event),
+    Words(ime::Words),
+    Claude(u32, claude::Event),
+    Cli(u32, pty::Event),
+    Hear(u32, hear::Event),
+}
+
+fn display(s: &str) {
+    let _ = Command::new("/usr/local/bin/display").arg(s).output();
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let opt = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1));
+    if let Some(ssid) = opt("--connect") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let s = s.trim_end_matches(['\r', '\n']);
+        let (sec, secret) = if s.is_empty() { (wifi::Sec::Open, None) } else { (wifi::Sec::Psk, Some(s)) };
+        match wifi::connect(ssid.as_bytes(), sec, secret) {
+            Ok(()) => println!("connected, {}", ip_of("wlan0")),
+            Err(e) => {
+                println!("{}", e.text());
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--type") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let t = Instant::now();
+        let mut i = ime::Ime::new(&ime::Words::load());
+        let (load, t) = (t.elapsed(), Instant::now());
+        let mut offers = Vec::new();
+        let n = s.trim_end().chars().map(|c| {
+            i.key(c);
+            offers = i.suggestions();
+        }).count();
+        println!("{}\nsuggestions: {offers:?}\nloaded in {load:.0?}, {:.1?} a key", i.text(), t.elapsed() / n.max(1) as u32);
+        return;
+    }
     let mut sc = Screen::new();
     let mut cpu = Cpu { idle: 0, total: 0 };
+    let mut ui = ui::Ui::new();
     let bl = backlight();
-    let args: Vec<String> = std::env::args().collect();
-    let once = args.iter().any(|a| a == "--once");
-    // --off-after N: turn the screen off N seconds after it came on (Power key, display on, boot); 0 never.
-    let off_after = args.iter().position(|a| a == "--off-after")
-        .and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(OFF_AFTER);
-    let mut on_for = 0u64; // seconds the screen has been on
-    let mut tick = 0u64;
+    if args.iter().any(|a| a == "--once") {
+        if let Err(e) = draw(&mut sc, &mut cpu, &ui) {
+            eprintln!("statusd: {e}");
+        }
+        return;
+    }
+    // --off-after N: turn the screen off N seconds after it came on (Power key, touch, boot) or was last touched; 0 never.
+    let off_after = Duration::from_secs(opt("--off-after").and_then(|v| v.parse().ok()).unwrap_or(OFF_AFTER));
+    let (tx, rx) = mpsc::channel();
+    let t = tx.clone();
+    // Fingers come in panel pixels; the pages start at the margin.
+    let (panel, margin) = PANEL.get().map_or(((sc.w, sc.h), (0.0, 0.0)), |p| ((p.w, p.h), (p.x as f32, p.y as f32)));
+    touch::spawn(panel, move |e| {
+        let (dx, dy) = margin;
+        t.send(Msg::Touch(match e {
+            Touch::Down(x, y) => Touch::Down(x - dx, y - dy),
+            Touch::Move(x, y) => Touch::Move(x - dx, y - dy),
+            Touch::Up(x, y) => Touch::Up(x - dx, y - dy),
+        })).is_ok()
+    });
+    let t = tx.clone();
+    std::thread::spawn(move || t.send(Msg::Words(ime::Words::load())));
+    let t = tx.clone();
+    ui.chat.listen(chat::tell(move |run, e| t.send(Msg::Claude(run, e)).is_ok()));
+    let (t, h) = (tx.clone(), tx.clone());
+    ui.cli.listen(std::sync::Arc::new(move |run, e| t.send(Msg::Cli(run, e)).is_ok()),
+        std::sync::Arc::new(move |run, e| h.send(Msg::Hear(run, e)).is_ok()));
+    let jobs = wifi::spawn(move |e| tx.send(Msg::Wifi(e)).is_ok());
+
+    let every = Duration::from_secs(EVERY);
+    let mut used = Instant::now(); // when the screen came on or was last touched
+    let mut drawn = Instant::now(); // the last status page, or the last CPU sample while dark
+    let (mut was_on, mut waking) = (false, false);
+    let (mut streamed, mut shown) = (false, Instant::now()); // Claude said something not drawn yet; the last drawing
     loop {
-        if screen_on(&bl) {
-            // Draw at once when the screen has just come on, then every EVERY seconds.
-            if on_for == 0 || tick % EVERY == 0 {
-                if let Err(e) = draw(&mut sc, &mut cpu) {
+        let mut dirty = ui.tick();
+        ui.chat.tick();
+        if ui.cli.tick() {
+            dirty = true;
+            used = Instant::now();
+            if !screen_on(&bl) {
+                display("on"); // Claude Code waits for an answer; the PIN still comes first
+            }
+        }
+        dirty |= ui.counting();
+        let first = rx.recv_timeout(Duration::from_millis(if ui.repeating() || streamed { 30 } else { 1000 })).ok();
+        for m in first.into_iter().chain(rx.try_iter()) {
+            match m {
+                Msg::Touch(t) => {
+                    used = Instant::now();
+                    if matches!(t, Touch::Down(..)) && !screen_on(&bl) {
+                        display("on");
+                        waking = true; // this touch only wakes the screen
+                    }
+                    if !waking {
+                        let look = ui.look();
+                        if let Some(j) = ui.touch(t) {
+                            let _ = jobs.send(j);
+                        }
+                        dirty |= !matches!(t, Touch::Move(..)) || ui.look() != look;
+                    }
+                    if matches!(t, Touch::Up(..)) {
+                        waking = false;
+                    }
+                }
+                Msg::Claude(run, e) => {
+                    let was = ui.chat.status();
+                    let waits = ui.chat.event(run, e);
+                    streamed |= !ui.on_status() || ui.chat.status() != was;
+                    if waits {
+                        used = Instant::now();
+                        if !screen_on(&bl) {
+                            display("on"); // Claude waits for an answer; the PIN still comes first
+                        }
+                    }
+                }
+                Msg::Cli(run, e) => {
+                    let was = ui.cli.status();
+                    ui.cli.event(run, e);
+                    streamed |= ui.on_cli() || (ui.on_status() && ui.cli.status() != was);
+                }
+                Msg::Hear(run, e) => {
+                    ui.hear_event(run, e);
+                    streamed |= ui.on_cli();
+                }
+                Msg::Words(w) => {
+                    ui.set_words(&w);
+                    dirty = true;
+                }
+                Msg::Wifi(wifi::Event::View(v)) => {
+                    ui.set_view(v);
+                    dirty |= !ui.on_status();
+                }
+                Msg::Wifi(wifi::Event::Done(ssid, r)) => {
+                    ui.done(ssid, r);
+                    used = Instant::now(); // time to read the result
+                    dirty |= !ui.on_status();
+                }
+            }
+        }
+        let on = screen_on(&bl);
+        if on && !was_on {
+            used = Instant::now();
+            dirty = true;
+        } else if !on && was_on {
+            ui.reset(); // also drops a half typed password
+        }
+        was_on = on;
+        let due = drawn.elapsed() >= every;
+        let gap = if ui.on_cli() && used.elapsed() < Duration::from_secs(1) { ECHO } else { REDRAW };
+        if streamed && (!on || shown.elapsed() >= gap) {
+            streamed = false;
+            dirty = true;
+        }
+        if !on {
+            if due {
+                cpu.busy();
+                drawn = Instant::now();
+            }
+            continue;
+        }
+        if ui.on_status() {
+            if dirty || due {
+                drawn = Instant::now();
+                shown = drawn;
+                if let Err(e) = draw(&mut sc, &mut cpu, &ui) {
                     eprintln!("statusd: {e}");
                 }
             }
-            on_for += 1;
-            if off_after > 0 && on_for >= off_after {
-                let _ = Command::new("/usr/local/bin/display").arg("off").output();
-                on_for = 0;
-            }
-        } else {
-            on_for = 0;
-            if tick % EVERY == 0 {
-                cpu.busy();
+        } else if dirty {
+            shown = Instant::now();
+            ui.draw(&mut sc);
+            if let Err(e) = sc.show() {
+                eprintln!("statusd: {e}");
             }
         }
-        if once {
-            break;
+        let off = if ui.on_claude() { off_after.max(CHAT_OFF_AFTER) } else { off_after };
+        if !off_after.is_zero() && used.elapsed() >= off && ui.view.connecting.is_none() {
+            display("off");
         }
-        tick += 1;
-        sleep(Duration::from_secs(1));
     }
 }

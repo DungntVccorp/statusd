@@ -1,0 +1,1151 @@
+//! The pages: settings, the wifi list, the password keyboard, a page to try Vietnamese typing, the PIN,
+//! and the frame and keyboard of the Claude Code page (cli.rs) and the older chat page (chat.rs). Portrait, 720 wide.
+use crate::chat::{Chat, Tap};
+use crate::cli::{self, Cli};
+use crate::ime::{Ime, Words};
+use crate::pin::{self, Pin};
+use crate::touch::Touch;
+use crate::wifi::{good_secret, Fail, Job, Net, Sec, View};
+use crate::{Rgb, Screen, BG, BLUE, GREEN, GREY, RED, TRACK, WHITE};
+use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+const FONT: &str = "/usr/share/fonts/inter/InterVariable.ttf";
+pub const W: f32 = 720.0;
+pub const H: f32 = 1280.0;
+pub const PANEL: Rgb = (30, 30, 38);
+pub const PRESSED: Rgb = (75, 75, 92);
+const LIST_Y: f32 = 230.0;
+const ROW: f32 = 104.0;
+const KEYS_Y: f32 = 760.0;
+const KEY_H: f32 = 120.0;
+const TAP: f32 = 24.0; // a finger that moves further than this scrolls
+const SLIDE: f32 = 50.0; // a key still counts when the finger slides this far before it lifts
+pub const OFFERS_Y: f32 = 674.0; // the row of suggested words
+const OFFERS_H: f32 = 78.0;
+const TEXT: Rect = (24.0, 150.0, 672.0, 512.0);
+const LINE: f32 = 54.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Layer {
+    Letters,
+    Digits,
+    Symbols,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shift {
+    Off,
+    Once,
+    Lock,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Page {
+    Status,
+    Settings,
+    Wifi,
+    Password { ssid: Vec<u8>, text: String },
+    Try,
+    Pin { first: Option<String>, text: String }, // first: a new PIN, to be typed again
+    Cli,
+    Chat,
+    Sessions,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Target {
+    Gear,
+    Claude,
+    PinOk,
+    Chat(Tap),
+    Terminal,
+    Special(cli::Key),
+    Zoom(bool), // true: larger
+    Back,
+    WifiRow,
+    TryRow,
+    Clear,
+    Vi,
+    Offer(usize),
+    Rescan,
+    Net(usize),
+    Key(char),
+    Shift,
+    Delete,
+    Layer(Layer),
+    Eye,
+    Connect,
+    Nothing,
+}
+
+pub type Rect = (f32, f32, f32, f32);
+const CLAUDE: Rect = (24.0, 1144.0, 672.0, 116.0);
+const GEAR: Rect = (570.0, 0.0, 150.0, 140.0);
+const BACK: Rect = (0.0, 0.0, 150.0, 140.0);
+const BACK_CLI: Rect = (0.0, 0.0, 400.0, 90.0);
+const WIFI_ROW: Rect = (24.0, 160.0, 672.0, 110.0);
+const TRY_ROW: Rect = (24.0, 290.0, 672.0, 110.0);
+const RESCAN: Rect = (510.0, 20.0, 190.0, 100.0);
+const FIELD: Rect = (24.0, 230.0, 672.0, 110.0);
+const EYE: Rect = (546.0, 230.0, 150.0, 110.0);
+const CONNECT: Rect = (24.0, 380.0, 672.0, 110.0);
+
+pub fn inside(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+pub struct Ui {
+    font: Option<FontVec>,
+    page: Page,
+    pub view: View,
+    note: Option<(String, bool)>, // the message on the wifi pages; true: an error
+    layer: Layer,
+    shift: Shift,
+    show: bool,
+    scroll: f32,
+    held: Target,
+    from: Option<(f32, f32, f32)>, // where the finger went down, and the scroll position then
+    repeat: Option<Instant>, // when Delete, held down, deletes again
+    ime: Option<Ime>, // None until the word lists are loaded
+    offers: Vec<String>,
+    pub cli: Cli,
+    pub chat: Chat,
+    old: bool, // the button opens the chat page: STATUSD_CHAT=1
+    pin: Pin,
+    unlocked: bool, // the PIN was typed since the screen came on
+}
+
+pub fn font() -> Option<FontVec> {
+    std::fs::read(FONT).ok().and_then(|b| FontVec::try_from_vec(b).ok())
+}
+
+fn name(ssid: &[u8]) -> String {
+    String::from_utf8_lossy(ssid).chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+impl Ui {
+    pub fn new() -> Ui {
+        let font = font();
+        if font.is_none() {
+            eprintln!("statusd: no {FONT}, so no settings");
+        }
+        Ui { font, page: Page::Status, view: View::default(), note: None, layer: Layer::Letters, shift: Shift::Off,
+            show: false, scroll: 0.0, held: Target::Nothing, from: None, repeat: None, ime: None, offers: Vec::new(),
+            cli: Cli::standard(), chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
+    }
+
+    pub fn set_words(&mut self, w: &Words) {
+        self.ime = Some(Ime::new(w));
+        self.chat.ime = Some(Ime::new(w));
+        self.cli.ime = Some(Ime::new(w));
+    }
+
+    /// The text field of this page.
+    fn field(&mut self) -> Option<&mut Ime> {
+        match self.page { Page::Chat => self.chat.ime.as_mut(), Page::Cli => self.cli.ime.as_mut(), _ => self.ime.as_mut() }
+    }
+
+    /// The Claude pages: the screen stays on longer.
+    pub fn on_claude(&self) -> bool {
+        self.on_cli() || self.on_chat()
+    }
+
+    pub fn on_cli(&self) -> bool {
+        self.page == Page::Cli
+    }
+
+    fn on_chat(&self) -> bool {
+        matches!(self.page, Page::Chat | Page::Sessions)
+    }
+
+    /// The PIN page counts down.
+    pub fn counting(&self) -> bool {
+        matches!(self.page, Page::Pin { .. }) && self.pin.pause() > 0
+    }
+
+    /// Changes when a moving finger changes what is on the screen.
+    pub fn look(&self) -> (f32, bool) {
+        (self.scroll + self.chat.look(), self.held == Target::Nothing)
+    }
+
+    /// Delete or an arrow is held down: call tick often.
+    pub fn repeating(&self) -> bool {
+        self.repeat.is_some()
+    }
+
+    /// The same again while the key is held; true when it did.
+    pub fn tick(&mut self) -> bool {
+        let due = self.repeat.is_some_and(|t| Instant::now() >= t);
+        if due {
+            self.press(self.held);
+            self.repeat = Some(Instant::now() + Duration::from_millis(70));
+            self.from = None; // lifting the finger does not count once more
+        }
+        due
+    }
+
+    pub fn on_status(&self) -> bool {
+        self.page == Page::Status
+    }
+
+    /// Back to the status page; forgets a typed password and asks for the PIN again.
+    pub fn reset(&mut self) {
+        self.unlocked = false;
+        self.open(Page::Status);
+        self.note = None;
+        self.held = Target::Nothing;
+        self.from = None;
+        self.repeat = None;
+    }
+
+    fn open(&mut self, p: Page) {
+        self.page = p;
+        self.layer = Layer::Letters;
+        self.shift = Shift::Off;
+        self.show = false;
+        self.offers.clear();
+        if let Some(i) = &mut self.ime {
+            i.clear();
+        }
+        if self.page == Page::Chat { self.chat.show() } else { self.chat.hide() }
+        if self.page == Page::Cli { self.cli.show() } else { self.cli.hide() }
+    }
+
+    fn open_claude(&mut self) {
+        self.open(if self.old { Page::Chat } else { Page::Cli });
+    }
+
+    /// The PIN was typed.
+    fn enter_pin(&mut self) {
+        let Page::Pin { first, text } = &mut self.page else { return };
+        let (first, text) = (first.take(), std::mem::take(text));
+        let bad = |t: String| Some((t, true));
+        if self.pin.is_set() {
+            if self.pin.check(&text) {
+                self.unlocked = true;
+            } else {
+                self.note = bad("Sai mã PIN".into());
+            }
+        } else if text.len() < pin::MIN {
+            self.note = bad(format!("Cần ít nhất {} số", pin::MIN));
+        } else if first.is_none() {
+            self.note = None;
+            self.page = Page::Pin { first: Some(text), text: String::new() };
+        } else if first.as_ref() != Some(&text) {
+            self.note = bad("Hai lần không giống nhau, nhập lại từ đầu".into());
+        } else {
+            match self.pin.set(&text) {
+                Ok(()) => self.unlocked = true,
+                Err(e) => self.note = bad(format!("Không lưu được: {e}")),
+            }
+        }
+        if self.unlocked {
+            self.note = None;
+            self.open_claude();
+        }
+    }
+
+    pub fn set_view(&mut self, v: View) {
+        self.view = v;
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
+    /// A connection attempt ended.
+    pub fn done(&mut self, ssid: Vec<u8>, r: Result<(), Fail>) {
+        let Err(e) = r else {
+            self.note = Some((format!("Đã kết nối {}", name(&ssid)), false));
+            return;
+        };
+        let back = self.view.current.as_ref().map(|c| format!(", đã quay lại {}", name(c))).unwrap_or_default();
+        self.note = Some((format!("{}{back}", e.text()), true));
+        if e == Fail::WrongKey && self.page == Page::Wifi {
+            self.open(Page::Password { ssid, text: String::new() });
+        }
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.view.nets.len() as f32 * ROW - (H - LIST_Y)).max(0.0)
+    }
+
+    fn target(&self, x: f32, y: f32) -> Target {
+        let t = |r, t| inside(r, x, y).then_some(t);
+        match &self.page {
+            Page::Status => t(GEAR, Target::Gear).or(t(CLAUDE, Target::Claude)),
+            Page::Pin { .. } => t(BACK, Target::Back).or_else(|| self.key_at(x, y)),
+            Page::Cli => t(BACK_CLI, Target::Back).or(t(cli::SMALLER, Target::Zoom(false))).or(t(cli::LARGER, Target::Zoom(true)))
+                .or(self.cli.on_terminal(y).then_some(Target::Terminal)).or_else(|| self.cli.key_at(x, y).map(Target::Special))
+                .or_else(|| self.key_at(x, y)).or_else(|| self.offer_at(x, y)),
+            Page::Sessions => t(BACK, Target::Back).or_else(|| self.chat.list_target(x, y).map(Target::Chat)),
+            Page::Chat if self.chat.typing && y >= OFFERS_Y => self.key_at(x, y).or_else(|| self.offer_at(x, y)),
+            Page::Chat => t(BACK, Target::Back).or_else(|| self.chat.target(self.font.as_ref()?, x, y).map(Target::Chat)),
+            Page::Settings => t(BACK, Target::Back).or(t(WIFI_ROW, Target::WifiRow)).or(t(TRY_ROW, Target::TryRow)),
+            Page::Wifi => t(BACK, Target::Back).or(t(RESCAN, Target::Rescan)).or_else(|| {
+                let i = ((y - LIST_Y + self.scroll) / ROW) as usize;
+                (y >= LIST_Y && i < self.view.nets.len()).then_some(Target::Net(i))
+            }),
+            Page::Password { .. } => t(BACK, Target::Back).or(t(EYE, Target::Eye)).or(t(CONNECT, Target::Connect))
+                .or_else(|| self.key_at(x, y)),
+            Page::Try => t(BACK, Target::Back).or(t(RESCAN, Target::Clear)).or_else(|| self.key_at(x, y))
+                .or_else(|| self.offer_at(x, y)),
+        }.unwrap_or(Target::Nothing)
+    }
+
+    fn keys(&self) -> Vec<(Target, String, Rect)> {
+        let vi = match self.page {
+            Page::Pin { .. } => return pinpad(),
+            Page::Try => self.ime.as_ref().map(|i| i.vi),
+            Page::Chat => self.chat.ime.as_ref().map(|i| i.vi),
+            Page::Cli if !self.cli.typing => return Vec::new(),
+            Page::Cli => return keys(self.layer, self.shift, self.cli.ime.as_ref().map(|i| i.vi).or(Some(false)), (cli::KEYS_Y, cli::KEY_H)),
+            _ => None,
+        };
+        keys(self.layer, self.shift, vi, (KEYS_Y, KEY_H))
+    }
+
+    fn offer_at(&self, x: f32, y: f32) -> Option<Target> {
+        self.offer_cells().into_iter().find(|c| inside(c.1, x, y)).map(|c| Target::Offer(c.0))
+    }
+
+    fn key_at(&self, x: f32, y: f32) -> Option<Target> {
+        self.keys().into_iter().find(|k| inside(k.2, x, y)).map(|k| k.0)
+    }
+
+    /// The suggested words that fit in their row.
+    fn offer_cells(&self) -> Vec<(usize, Rect)> {
+        let Some(f) = &self.font else { return Vec::new() };
+        let (y, h) = if self.on_cli() { (cli::OFFERS_Y, cli::KEYS_Y - cli::OFFERS_Y) } else { (OFFERS_Y, OFFERS_H) };
+        if self.on_cli() && !self.cli.typing {
+            return Vec::new();
+        }
+        let mut x = 20.0;
+        self.offers.iter().enumerate().map_while(|(i, s)| {
+            let w = (width(f, 36.0, s) + 44.0).max(96.0);
+            let r = (x, y, w, h);
+            x += w;
+            (x <= W - 20.0).then_some((i, r))
+        }).collect()
+    }
+
+    pub fn touch(&mut self, t: Touch) -> Option<Job> {
+        self.font.as_ref()?;
+        match t {
+            Touch::Down(x, y) => {
+                self.held = self.target(x, y);
+                let list = self.page == Page::Sessions;
+                self.from = Some((x, y, if self.on_chat() { self.chat.grab(list, y) } else { self.scroll }));
+                self.cli.grab();
+                let again = matches!(self.held, Target::Delete | Target::Special(cli::Key::Left | cli::Key::Right | cli::Key::Up | cli::Key::Down));
+                self.repeat = again.then(|| Instant::now() + Duration::from_millis(450));
+            }
+            Touch::Move(x, y) => {
+                let (fx, fy, s) = self.from?;
+                if (x - fx).hypot(y - fy) > TAP && matches!(self.held, Target::Net(_) | Target::Nothing | Target::Chat(_) | Target::Terminal) {
+                    self.held = Target::Nothing;
+                }
+                if self.on_chat() && self.held == Target::Nothing && (x - fx).hypot(y - fy) > TAP
+                    && !(self.page == Page::Chat && self.chat.typing && fy >= OFFERS_Y) {
+                    self.chat.drag(self.page == Page::Sessions, fy, s, y - fy);
+                }
+                if self.on_cli() && self.held == Target::Nothing && self.cli.on_terminal(fy) {
+                    self.cli.drag(x, y, y - fy);
+                }
+                if self.page == Page::Wifi && self.held == Target::Nothing {
+                    self.scroll = (s + fy - y).clamp(0.0, self.max_scroll());
+                }
+            }
+            Touch::Up(x, y) => {
+                let held = std::mem::replace(&mut self.held, Target::Nothing);
+                self.repeat = None;
+                let (fx, fy, _) = self.from.take()?;
+                let top = if self.on_cli() { cli::OFFERS_Y - 76.0 } else { KEYS_Y };
+                let slid = fy >= top && !matches!(held, Target::Chat(_) | Target::Claude | Target::Terminal) && (x - fx).hypot(y - fy) < SLIDE;
+                if held != Target::Nothing && (slid || held == self.target(x, y)) {
+                    return self.press(held);
+                }
+            }
+        }
+        None
+    }
+
+    fn press(&mut self, t: Target) -> Option<Job> {
+        match t {
+            Target::Gear => self.open(Page::Settings),
+            Target::Claude if self.unlocked => self.open_claude(),
+            Target::Claude => self.open(Page::Pin { first: None, text: String::new() }),
+            Target::PinOk => self.enter_pin(),
+            Target::Terminal => self.cli.tap(),
+            Target::Zoom(larger) => self.cli.zoom(larger),
+            Target::Special(k) => {
+                self.cli.special(k);
+                self.offers.clear();
+            }
+            Target::Offer(n) if self.on_cli() => {
+                self.cli.pick(n);
+                self.cli_offers();
+            }
+            Target::Delete if self.on_cli() => {
+                self.cli.backspace();
+                self.cli_offers();
+            }
+            Target::Key(c) if self.on_cli() => {
+                self.cli.key(c, self.shift != Shift::Off); // Shift and Enter: a new line
+                self.cli_offers();
+                if self.shift == Shift::Once {
+                    self.shift = Shift::Off;
+                }
+            }
+            Target::Chat(t) => {
+                let typed = matches!(t, Tap::Send);
+                if self.chat.press(t) {
+                    self.open(if self.page == Page::Sessions { Page::Chat } else { Page::Sessions });
+                } else if typed {
+                    self.offers.clear();
+                    self.shift = Shift::Off;
+                    self.layer = Layer::Letters;
+                }
+            }
+            Target::Back => {
+                let p = match self.page {
+                    Page::Sessions => Page::Chat,
+                    Page::Password { .. } => Page::Wifi,
+                    Page::Wifi | Page::Try => Page::Settings,
+                    _ => Page::Status,
+                };
+                self.note = None;
+                self.open(p);
+            }
+            Target::TryRow => self.open(Page::Try),
+            Target::Clear => {
+                if let Some(i) = &mut self.ime {
+                    i.clear();
+                }
+                self.offers.clear();
+            }
+            Target::Vi => {
+                if let Some(i) = self.field() {
+                    i.set_vi(!i.vi);
+                    self.offers = i.suggestions();
+                }
+            }
+            Target::Offer(n) => {
+                if let Some(i) = self.field() {
+                    i.pick(n);
+                    self.offers = i.suggestions();
+                }
+            }
+            Target::WifiRow => {
+                self.open(Page::Wifi);
+                self.scroll = 0.0;
+                return Some(Job::Scan);
+            }
+            Target::Rescan if !self.view.scanning && self.view.connecting.is_none() => {
+                self.note = None;
+                return Some(Job::Scan);
+            }
+            Target::Net(i) if self.view.connecting.is_none() => return self.choose(self.view.nets.get(i)?.clone()),
+            Target::Eye => self.show = !self.show,
+            Target::Layer(l) => self.layer = l,
+            Target::Shift => self.shift = match self.shift { Shift::Off => Shift::Once, Shift::Once => Shift::Lock, Shift::Lock => Shift::Off },
+            Target::Key(c) => {
+                if let Page::Password { text, .. } = &mut self.page {
+                    if text.len() < 64 {
+                        text.push(c);
+                    }
+                } else if let Page::Pin { text, .. } = &mut self.page {
+                    if text.len() < 12 {
+                        text.push(c);
+                    }
+                } else if let Some(i) = self.field() {
+                    i.key(c);
+                    self.offers = i.suggestions();
+                }
+                if self.shift == Shift::Once {
+                    self.shift = Shift::Off;
+                }
+            }
+            Target::Delete => {
+                if let Page::Password { text, .. } | Page::Pin { text, .. } = &mut self.page {
+                    text.pop();
+                } else if let Some(i) = self.field() {
+                    i.backspace();
+                    self.offers = i.suggestions();
+                }
+            }
+            Target::Connect => {
+                let Page::Password { ssid, text } = &self.page else { return None };
+                if !good_secret(text) || self.view.connecting.is_some() {
+                    return None;
+                }
+                let job = Job::Connect { ssid: ssid.clone(), sec: Sec::Psk, secret: Some(text.clone()) };
+                self.note = None;
+                self.open(Page::Wifi);
+                return Some(job);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Something about what the user says to Claude Code.
+    pub fn hear_event(&mut self, run: u32, e: crate::hear::Event) {
+        self.cli.hear_event(run, e);
+        if self.on_cli() {
+            self.cli_offers();
+        }
+    }
+
+    fn cli_offers(&mut self) {
+        self.offers = self.cli.ime.as_mut().map(|i| i.suggestions()).unwrap_or_default();
+    }
+
+    fn choose(&mut self, n: Net) -> Option<Job> {
+        self.note = None;
+        if self.view.current.as_ref() == Some(&n.ssid) {
+            self.note = Some((format!("Đang dùng {}", name(&n.ssid)), false));
+        } else if n.sec == Sec::Unsupported {
+            self.note = Some(("Kiểu bảo mật này chưa được hỗ trợ".into(), true));
+        } else if n.sec == Sec::Open || self.view.saved.contains(&n.ssid) {
+            return Some(Job::Connect { ssid: n.ssid, sec: n.sec, secret: None });
+        } else {
+            self.open(Page::Password { ssid: n.ssid, text: String::new() });
+        }
+        None
+    }
+
+    /// The buttons on the status page.
+    pub fn draw_buttons(&self, sc: &mut Screen) {
+        let Some(f) = &self.font else { return };
+        gear(sc, 645.0, 68.0, 32.0, if self.held == Target::Gear { WHITE } else { GREY });
+        let (t, c) = if self.old { self.chat.status() } else { self.cli.status() };
+        round(sc, CLAUDE, 24.0, if self.held == Target::Claude { PRESSED } else { (40, 48, 74) });
+        text(sc, f, 56.0, 1200.0, 42.0, "Claude Code", WHITE);
+        text(sc, f, 56.0, 1240.0, 27.0, t, c);
+        text(sc, f, 648.0, 1218.0, 56.0, "›", WHITE);
+    }
+
+    pub fn draw(&mut self, sc: &mut Screen) {
+        if let (Page::Chat, Some(f)) = (&self.page, &self.font) {
+            self.chat.layout(f);
+        }
+        let Some(f) = &self.font else { return };
+        sc.clear();
+        let bg = |t: Target| if self.held == t { PRESSED } else { PANEL };
+        if let Page::Wifi = self.page {
+            self.draw_list(sc, f);
+        }
+        let held = match self.held { Target::Chat(t) => Some(t), _ => None };
+        let title = match &self.page {
+            Page::Status => return,
+            Page::Cli => {
+                self.cli.draw(sc, f, match self.held { Target::Special(k) => Some(k), _ => None });
+                self.draw_offers(sc, f);
+                self.draw_keys(sc, f);
+                String::new()
+            }
+            Page::Pin { .. } => "Claude Code".into(),
+            Page::Chat => {
+                self.chat.draw(sc, f, held);
+                if self.chat.typing {
+                    self.draw_offers(sc, f);
+                    self.draw_keys(sc, f);
+                }
+                String::new()
+            }
+            Page::Sessions => {
+                self.chat.draw_list(sc, f, held);
+                String::new()
+            }
+            Page::Settings => "Cài đặt".into(),
+            Page::Wifi => "Wi-Fi".into(),
+            Page::Password { ssid, .. } => name(ssid),
+            Page::Try => "Gõ thử".into(),
+        };
+        text(sc, f, 34.0, if self.on_cli() { 72.0 } else { 92.0 }, 72.0, "‹", if self.held == Target::Back { WHITE } else { BLUE });
+        let room = if self.page == Page::Wifi { 380.0 } else { 580.0 };
+        text(sc, f, 100.0, 88.0, 48.0, &fit(f, 48.0, &title, room), WHITE);
+        if matches!(self.page, Page::Wifi | Page::Password { .. }) {
+            let (t, c) = if let Some(s) = &self.view.connecting {
+                (format!("Đang kết nối {}…", name(s)), BLUE)
+            } else if let Some((t, bad)) = &self.note {
+                (t.clone(), if *bad { RED } else { GREEN })
+            } else if !self.view.ready {
+                ("Wi-Fi chưa sẵn sàng".into(), RED)
+            } else if self.view.scanning {
+                ("Đang dò mạng…".into(), GREY)
+            } else if self.view.nets.is_empty() {
+                ("Không thấy mạng nào".into(), GREY)
+            } else {
+                (String::new(), GREY)
+            };
+            text(sc, f, 34.0, 188.0, 30.0, &fit(f, 30.0, &t, 652.0), c);
+        }
+        match &self.page {
+            Page::Settings => {
+                round(sc, WIFI_ROW, 20.0, bg(Target::WifiRow));
+                text(sc, f, 54.0, 229.0, 40.0, "Wi-Fi", WHITE);
+                let v = self.view.current.as_ref().map_or("Chưa kết nối".into(), |c| name(c));
+                let v = fit(f, 34.0, &v, 380.0);
+                text(sc, f, 630.0 - width(f, 34.0, &v), 227.0, 34.0, &v, GREY);
+                text(sc, f, 648.0, 230.0, 48.0, "›", GREY);
+                round(sc, TRY_ROW, 20.0, bg(Target::TryRow));
+                text(sc, f, 54.0, 359.0, 40.0, "Gõ thử tiếng Việt", WHITE);
+                text(sc, f, 648.0, 360.0, 48.0, "›", GREY);
+            }
+            Page::Try => self.draw_try(sc, f),
+            Page::Cli | Page::Chat | Page::Sessions => {}
+            Page::Pin { first, text: pin } => {
+                let new = !self.pin.is_set();
+                let t = match (new, first) { (false, _) => "Nhập mã PIN", (true, None) => "Đặt mã PIN mới", _ => "Nhập lại mã PIN" };
+                centered(sc, f, W / 2.0, 250.0, 46.0, t, WHITE);
+                centered(sc, f, W / 2.0, 370.0, 70.0, &"•".repeat(pin.len()), WHITE);
+                let pause = self.pin.pause();
+                if pause > 0 {
+                    centered(sc, f, W / 2.0, 460.0, 30.0, &format!("Sai nhiều lần, thử lại sau {pause} giây"), RED);
+                } else if let Some((t, _)) = &self.note {
+                    centered(sc, f, W / 2.0, 460.0, 30.0, t, RED);
+                } else if new {
+                    centered(sc, f, W / 2.0, 460.0, 27.0, "Claude có toàn quyền trên máy này,", GREY);
+                    centered(sc, f, W / 2.0, 498.0, 27.0, "nên cần mã PIN mỗi khi màn hình vừa tắt.", GREY);
+                }
+                self.draw_keys(sc, f);
+            }
+            Page::Wifi => {
+                round(sc, (530.0, 36.0, 166.0, 72.0), 20.0, bg(Target::Rescan));
+                let on = !self.view.scanning && self.view.connecting.is_none();
+                centered(sc, f, 613.0, 83.0, 32.0, "Dò lại", if on { WHITE } else { GREY });
+            }
+            Page::Password { text: pw, .. } => {
+                round(sc, FIELD, 20.0, PANEL);
+                if pw.is_empty() {
+                    text(sc, f, 50.0, 298.0, 36.0, "Mật khẩu", GREY);
+                } else {
+                    let mut s = if self.show { pw.clone() } else { "•".repeat(pw.len()) };
+                    while width(f, 38.0, &s) > 480.0 {
+                        s.remove(0); // the end stays visible while typing
+                    }
+                    text(sc, f, 50.0, 298.0, 38.0, &s, WHITE);
+                }
+                centered(sc, f, 621.0, 297.0, 32.0, if self.show { "Ẩn" } else { "Hiện" }, BLUE);
+                let ok = good_secret(pw);
+                round(sc, CONNECT, 20.0, if !ok { TRACK } else if self.held == Target::Connect { PRESSED } else { (40, 100, 210) });
+                centered(sc, f, 360.0, 449.0, 40.0, "Kết nối", if ok { WHITE } else { GREY });
+                if !ok {
+                    centered(sc, f, 360.0, 540.0, 28.0, "Mật khẩu cần ít nhất 8 ký tự", GREY);
+                }
+                self.draw_keys(sc, f);
+            }
+            Page::Status => {}
+        }
+    }
+
+    fn draw_keys(&self, sc: &mut Screen, f: &FontVec) {
+        for (t, label, r) in self.keys() {
+            let lit = t == Target::Shift && self.shift != Shift::Off;
+            let r = (r.0 + 4.0, r.1 + 5.0, r.2 - 8.0, r.3 - 10.0);
+            round(sc, r, 12.0, if lit { (40, 100, 210) } else if self.held == t { PRESSED } else { PANEL });
+            let px = if label.chars().count() > 1 { 30.0 } else { 42.0 };
+            centered(sc, f, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0 + px * 0.34, px, &label, WHITE);
+            if t == Target::Shift && self.shift == Shift::Lock {
+                round(sc, (r.0 + r.2 / 2.0 - 16.0, r.1 + r.3 - 18.0, 32.0, 5.0), 2.0, WHITE);
+            }
+        }
+    }
+
+    fn draw_try(&self, sc: &mut Screen, f: &FontVec) {
+        round(sc, (530.0, 36.0, 166.0, 72.0), 20.0, if self.held == Target::Clear { PRESSED } else { PANEL });
+        centered(sc, f, 613.0, 83.0, 32.0, "Xóa hết", WHITE);
+        round(sc, TEXT, 20.0, PANEL);
+        let Some(ime) = &self.ime else {
+            text(sc, f, 50.0, 212.0, 36.0, "Đang tải bộ gõ…", GREY);
+            return;
+        };
+        let s = ime.text();
+        let mut lines = wrap(f, 38.0, &s, TEXT.2 - 56.0);
+        let fits = (TEXT.3 / LINE) as usize;
+        let lines = lines.split_off(lines.len().saturating_sub(fits)); // the end stays visible
+        for (i, l) in lines.iter().enumerate() {
+            let y = TEXT.1 + 52.0 + i as f32 * LINE;
+            text(sc, f, 50.0, y, 38.0, l, WHITE);
+            if i + 1 == lines.len() {
+                sc.rect((52.0 + width(f, 38.0, l)) as usize, y as usize - 36, 3, 46, BLUE); // the cursor
+            }
+        }
+        if s.is_empty() {
+            text(sc, f, 62.0, TEXT.1 + 52.0, 38.0, "Gõ Telex, ví dụ: tieengs Vieetj", GREY);
+        }
+        self.draw_offers(sc, f);
+        self.draw_keys(sc, f);
+    }
+
+    fn draw_offers(&self, sc: &mut Screen, f: &FontVec) {
+        for (i, r) in self.offer_cells() {
+            round(sc, (r.0 + 4.0, r.1 + 5.0, r.2 - 8.0, r.3 - 10.0), 14.0, if self.held == Target::Offer(i) { PRESSED } else { TRACK });
+            centered(sc, f, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0 + 12.0, 36.0, &self.offers[i], WHITE);
+        }
+    }
+
+    fn draw_list(&self, sc: &mut Screen, f: &FontVec) {
+        for (i, n) in self.view.nets.iter().enumerate() {
+            let y = LIST_Y + i as f32 * ROW - self.scroll;
+            if y + ROW < LIST_Y || y > H {
+                continue;
+            }
+            let used = self.view.current.as_ref() == Some(&n.ssid);
+            round(sc, (24.0, y + 4.0, 672.0, ROW - 8.0), 18.0, if self.held == Target::Net(i) { PRESSED } else { PANEL });
+            if used {
+                line(sc, (46.0, y + 54.0), (56.0, y + 64.0), 5.0, GREEN);
+                line(sc, (56.0, y + 64.0), (76.0, y + 40.0), 5.0, GREEN);
+            }
+            let saved = !used && self.view.saved.contains(&n.ssid);
+            let c = if used { GREEN } else if n.sec == Sec::Unsupported { GREY } else { WHITE };
+            text(sc, f, 94.0, y + 64.0, 36.0, &fit(f, 36.0, &name(&n.ssid), if saved { 350.0 } else { 450.0 }), c);
+            if saved {
+                text(sc, f, 470.0, y + 62.0, 26.0, "Đã lưu", GREY);
+            }
+            if n.sec != Sec::Open {
+                lock(sc, 590.0, y + 52.0);
+            }
+            let bars = match n.signal { s if s >= -55 => 4, s if s >= -67 => 3, s if s >= -78 => 2, _ => 1 };
+            for b in 0..4 {
+                let h = 10.0 + 9.0 * b as f32;
+                round(sc, (624.0 + 13.0 * b as f32, y + 70.0 - h, 9.0, h), 2.0, if b < bars { WHITE } else { TRACK });
+            }
+        }
+        sc.rect(0, 0, W as usize, LIST_Y as usize, BG); // rows scroll under the header
+    }
+}
+
+/// Lines no wider than max, broken at spaces; a longer word is broken anywhere.
+pub fn wrap(f: &FontVec, px: f32, s: &str, max: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in s.split('\n') {
+        let (mut l, mut w) = (String::new(), 0.0);
+        for c in p.chars() {
+            l.push(c);
+            w += width(f, px, c.encode_utf8(&mut [0; 4]));
+            if w > max && c != ' ' {
+                let at = l.trim_end().rfind(' ').map_or(l.len() - c.len_utf8(), |i| i + 1);
+                let rest = l.split_off(at);
+                out.push(std::mem::replace(&mut l, rest));
+                w = width(f, px, &l);
+            }
+        }
+        out.push(l);
+    }
+    out
+}
+
+fn pinpad() -> Vec<(Target, String, Rect)> {
+    let digit = |c: char| (Target::Key(c), c.to_string());
+    let mut k: Vec<_> = ('1'..='9').map(digit).collect();
+    k.extend([(Target::Delete, "Xóa".into()), digit('0'), (Target::PinOk, "OK".into())]);
+    k.into_iter().enumerate().map(|(i, (t, l))| (t, l, ((i % 3) as f32 * 240.0, KEYS_Y - 120.0 + (i / 3) as f32 * 150.0, 240.0, 150.0))).collect()
+}
+
+/// The keyboard: what a key does, its label and its cell. Cells touch, so there are no dead gaps.
+/// vi: for a text field, whether it types Vietnamese; None for a password. top: where it starts; high: a row.
+fn keys(layer: Layer, shift: Shift, vi: Option<bool>, (top, high): (f32, f32)) -> Vec<(Target, String, Rect)> {
+    let rows = match layer {
+        Layer::Letters => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+        Layer::Digits => ["1234567890", "-/:;()$&@\"", ".,?!'"],
+        Layer::Symbols => ["[]{}#%^*+=", "_\\|~<>`", ".,?!'"],
+    };
+    let mut out = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let y = top + i as f32 * high;
+        let side = if i == 2 { 108.0 } else { 0.0 };
+        let w = if i == 2 { (W - 2.0 * side) / r.len() as f32 } else { W / 10.0 };
+        let x0 = (W - w * r.len() as f32) / 2.0;
+        for (k, c) in r.chars().enumerate() {
+            let c = if shift == Shift::Off { c } else { c.to_ascii_uppercase() };
+            out.push((Target::Key(c), c.to_string(), (x0 + k as f32 * w, y, w, high)));
+        }
+    }
+    let y = top + 2.0 * high;
+    out.push(match layer {
+        Layer::Letters => (Target::Shift, "⇧".into(), (0.0, y, 108.0, high)),
+        Layer::Digits => (Target::Layer(Layer::Symbols), "#+=".into(), (0.0, y, 108.0, high)),
+        Layer::Symbols => (Target::Layer(Layer::Digits), "123".into(), (0.0, y, 108.0, high)),
+    });
+    out.push((Target::Delete, "Xóa".into(), (W - 108.0, y, 108.0, high)));
+    let y = y + high;
+    let (l, t) = if layer == Layer::Letters { (Layer::Digits, "123") } else { (Layer::Letters, "ABC") };
+    let row = match vi {
+        None => vec![(Target::Layer(l), t, 180.0), (Target::Key(' '), "Dấu cách", W - 180.0)],
+        Some(vi) => vec![(Target::Layer(l), t, 108.0), (Target::Vi, if vi { "VI" } else { "EN" }, 100.0), (Target::Key(','), ",", 72.0),
+            (Target::Key(' '), "Dấu cách", 260.0), (Target::Key('.'), ".", 72.0), (Target::Key('\n'), "↵", 108.0)],
+    };
+    let mut x = 0.0;
+    for (t, label, w) in row {
+        out.push((t, label.into(), (x, y, w, high)));
+        x += w;
+    }
+    out
+}
+
+pub fn scale(f: &FontVec, px: f32) -> PxScale {
+    PxScale::from(px * f.height_unscaled() / f.units_per_em().unwrap_or(2048.0)) // px is the em size
+}
+
+pub fn width(f: &FontVec, px: f32, s: &str) -> f32 {
+    s.chars().map(|c| glyph(f, px, c, |g| g.advance)).sum()
+}
+
+pub fn fit(f: &FontVec, px: f32, s: &str, max: f32) -> String {
+    if width(f, px, s) <= max {
+        return s.into();
+    }
+    let mut c: Vec<char> = s.chars().collect();
+    while c.pop().is_some() {
+        let t = format!("{}…", c.iter().collect::<String>().trim_end());
+        if width(f, px, &t) <= max {
+            return t;
+        }
+    }
+    String::new()
+}
+
+fn blend(sc: &mut Screen, x: i32, y: i32, c: Rgb, a: f32) {
+    if x < 0 || y < 0 || x as usize >= sc.w || y as usize >= sc.h || a <= 0.0 {
+        return;
+    }
+    let i = y as usize * sc.stride + x as usize * 4;
+    let a = (a.min(1.0) * 256.0) as i32;
+    for (k, v) in [c.2, c.1, c.0].into_iter().enumerate() {
+        let d = sc.buf[i + k] as i32;
+        sc.buf[i + k] = (d + ((v as i32 - d) * a >> 8)) as u8;
+    }
+}
+
+/// A drawn character: its place next to the pen, its width, how much of each pixel it covers, and the advance.
+struct Glyph {
+    x: i32,
+    y: i32,
+    w: usize,
+    cover: Vec<f32>,
+    advance: f32,
+}
+
+thread_local!(static GLYPHS: RefCell<HashMap<(char, u32), Glyph>> = RefCell::default());
+
+/// The character at this size; drawn once and kept, as drawing outlines is slow. There is one font.
+fn glyph<R>(f: &FontVec, px: f32, ch: char, go: impl FnOnce(&Glyph) -> R) -> R {
+    GLYPHS.with_borrow_mut(|m| go(m.entry((ch, px.to_bits())).or_insert_with(|| {
+        let sf = f.as_scaled(scale(f, px));
+        let id = match sf.glyph_id(ch) { i if i.0 == 0 => sf.glyph_id('□'), i => i }; // not in the font
+        let mut g = Glyph { x: 0, y: 0, w: 0, cover: Vec::new(), advance: sf.h_advance(id) };
+        if let Some(o) = f.outline_glyph(id.with_scale_and_position(sf.scale(), point(0.0, 0.0))) {
+            let b = o.px_bounds();
+            (g.x, g.y, g.w) = (b.min.x as i32, b.min.y as i32, b.width() as usize);
+            o.draw(|_, _, v| g.cover.push(v)); // row by row
+        }
+        g
+    })))
+}
+
+/// y is the baseline.
+pub fn text(sc: &mut Screen, f: &FontVec, mut x: f32, y: f32, px: f32, s: &str, c: Rgb) {
+    for ch in s.chars() {
+        glyph(f, px, ch, |g| {
+            for (i, v) in g.cover.iter().enumerate() {
+                blend(sc, x.round() as i32 + g.x + (i % g.w) as i32, y.round() as i32 + g.y + (i / g.w) as i32, c, *v);
+            }
+            x += g.advance;
+        });
+    }
+}
+
+pub fn centered(sc: &mut Screen, f: &FontVec, cx: f32, y: f32, px: f32, s: &str, c: Rgb) {
+    text(sc, f, cx - width(f, px, s) / 2.0, y, px, s, c);
+}
+
+/// Every pixel in a box, with how much of it the shape covers; d is the distance to its edge, negative inside.
+fn shape(sc: &mut Screen, r: Rect, c: Rgb, d: impl Fn(f32, f32) -> f32) {
+    for y in r.1.floor() as i32..(r.1 + r.3).ceil() as i32 {
+        for x in r.0.floor() as i32..(r.0 + r.2).ceil() as i32 {
+            blend(sc, x, y, c, (0.5 - d(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0));
+        }
+    }
+}
+
+pub fn round(sc: &mut Screen, r: Rect, rad: f32, c: Rgb) {
+    let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+    let d = |x: f32, y: f32| {
+        let (qx, qy) = ((x - cx).abs() - r.2 / 2.0 + rad, (y - cy).abs() - r.3 / 2.0 + rad);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+    };
+    // Only the corners and the outermost pixels need the distance; the inside is filled
+    let (x0, y0, x1, y1) = (r.0.floor(), r.1.floor(), (r.0 + r.2).ceil(), (r.1 + r.3).ceil());
+    let (e, m) = (rad.ceil() + 1.0, 2.0);
+    if x1 - x0 <= 2.0 * e || y1 - y0 <= 2.0 * e {
+        return shape(sc, r, c, d);
+    }
+    for (y, h, side) in [(y0, m, x1 - x0), (y0 + m, e - m, e), (y0 + e, y1 - y0 - 2.0 * e, m), (y1 - e, e - m, e), (y1 - m, m, x1 - x0)] {
+        if side == x1 - x0 {
+            shape(sc, (x0, y, side, h), c, d);
+        } else {
+            shape(sc, (x0, y, side, h), c, d);
+            shape(sc, (x1 - side, y, side, h), c, d);
+            sc.rect((x0 + side) as usize, y as usize, (x1 - x0 - 2.0 * side) as usize, h as usize, c);
+        }
+    }
+}
+
+fn line(sc: &mut Screen, a: (f32, f32), b: (f32, f32), w: f32, c: Rgb) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let r = (a.0.min(b.0) - w, a.1.min(b.1) - w, dx.abs() + 2.0 * w, dy.abs() + 2.0 * w);
+    shape(sc, r, c, |x, y| {
+        let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        (x - a.0 - t * dx).hypot(y - a.1 - t * dy) - w / 2.0
+    });
+}
+
+pub fn microphone(sc: &mut Screen, cx: f32, cy: f32, c: Rgb) {
+    round(sc, (cx - 7.5, cy - 21.0, 15.0, 27.0), 7.5, c);
+    let y0 = cy - 2.0; // the holder: a half ring below, on a stand
+    shape(sc, (cx - 15.0, y0, 30.0, 16.0), c, |x, y| (((x - cx).hypot(y - y0) - 12.5).abs() - 1.5).max(y0 - y));
+    shape(sc, (cx - 2.0, cy + 11.0, 4.0, 7.0), c, |x, _| (x - cx).abs() - 1.5);
+    round(sc, (cx - 8.0, cy + 17.0, 16.0, 3.0), 1.5, c);
+}
+fn gear(sc: &mut Screen, cx: f32, cy: f32, r: f32, c: Rgb) {
+    shape(sc, (cx - r - 1.0, cy - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0), c, |x, y| {
+        let (d, a) = ((x - cx).hypot(y - cy), (y - cy).atan2(x - cx));
+        let edge = r * (0.86 + 0.14 * ((a * 8.0).cos() * 3.0).clamp(-1.0, 1.0));
+        (d - edge).max(r * 0.38 - d)
+    });
+}
+
+fn lock(sc: &mut Screen, cx: f32, cy: f32) {
+    shape(sc, (cx - 9.0, cy - 17.0, 18.0, 16.0), GREY, |x, y| ((x - cx).hypot((y - cy + 6.0).min(0.0)) - 7.0).abs() - 1.6);
+    round(sc, (cx - 11.0, cy - 3.0, 22.0, 18.0), 4.0, GREY);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ui(nets: Vec<Net>, current: Option<&[u8]>, saved: &[&[u8]]) -> Ui {
+        let mut u = Ui::new();
+        u.view = View { ready: true, nets, current: current.map(|c| c.to_vec()), saved: saved.iter().map(|s| s.to_vec()).collect(), ..View::default() };
+        u
+    }
+    fn net(s: &str, sec: Sec) -> Net {
+        Net { ssid: s.into(), signal: -50, sec }
+    }
+    fn tap(u: &mut Ui, x: f32, y: f32) -> Option<Job> {
+        assert!(u.touch(Touch::Down(x, y)).is_none());
+        u.touch(Touch::Up(x, y))
+    }
+    fn press_key(u: &mut Ui, t: Target) {
+        let r = u.keys().into_iter().find(|k| k.0 == t).unwrap_or_else(|| panic!("{t:?}")).2;
+        assert!(tap(u, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0).is_none());
+    }
+    #[test]
+    fn every_password_character_can_be_typed() {
+        for c in ' '..='~' {
+            let mut u = ui(vec![], None, &[]);
+            u.open(Page::Password { ssid: b"x".to_vec(), text: String::new() });
+            if c.is_ascii_uppercase() {
+                press_key(&mut u, Target::Shift);
+            } else if !c.is_ascii_lowercase() {
+                press_key(&mut u, Target::Layer(Layer::Digits));
+                if !u.keys().iter().any(|k| k.0 == Target::Key(c)) {
+                    press_key(&mut u, Target::Layer(Layer::Symbols));
+                }
+            }
+            press_key(&mut u, Target::Key(c));
+            assert_eq!(u.page, Page::Password { ssid: b"x".to_vec(), text: c.to_string() });
+        }
+    }
+    #[test]
+    fn labels_are_in_the_font() {
+        let f = Ui::new().font.unwrap();
+        let mut s = "‹›…•□→·+−←↑↓⇧Cài đặt Chưa kết nối Dò lại Mật khẩu Hiện Ẩn Đang dò mạng nghe, chạm để dừng chuyển thành chữ… Không thấy sẵn sàng đã quay".to_string();
+        for l in [Layer::Letters, Layer::Digits, Layer::Symbols] {
+            s.extend(keys(l, Shift::Off, Some(true), (KEYS_Y, KEY_H)).into_iter().map(|k| k.1));
+        }
+        let vi = "aàáảãạăằắẳẵặâầấẩẫậeèéẻẽẹêềếểễệiìíỉĩịoòóỏõọôồốổỗộơờớởỡợuùúủũụưừứửữựyỳýỷỹỵđ";
+        s = s + vi + &vi.to_uppercase();
+        assert_eq!(s.chars().filter(|c| f.glyph_id(*c).0 == 0).collect::<String>(), "");
+    }
+    #[test]
+    fn choosing_a_network() {
+        let nets = vec![net("Home", Sec::Psk), net("old", Sec::Psk), net("new", Sec::Psk), net("cafe", Sec::Open), net("w3", Sec::Unsupported)];
+        let mut u = ui(nets, Some(b"Home"), &[b"Home", b"old"]);
+        let row = |i: usize| LIST_Y + ROW * (i as f32 + 0.5);
+        assert!(tap(&mut u, 645.0, 68.0).is_none());
+        assert!(matches!(tap(&mut u, 300.0, 200.0), Some(Job::Scan)));
+        assert!(tap(&mut u, 300.0, row(0)).is_none() && u.page == Page::Wifi);
+        assert!(matches!(tap(&mut u, 300.0, row(1)), Some(Job::Connect { secret: None, .. })));
+        assert!(matches!(tap(&mut u, 300.0, row(3)), Some(Job::Connect { secret: None, sec: Sec::Open, .. })));
+        assert!(tap(&mut u, 300.0, row(4)).is_none() && u.page == Page::Wifi);
+        assert!(tap(&mut u, 300.0, row(2)).is_none());
+        for c in "passwor".chars() {
+            press_key(&mut u, Target::Key(c));
+        }
+        assert!(tap(&mut u, 300.0, 430.0).is_none()); // seven characters: too short
+        press_key(&mut u, Target::Key('d'));
+        let Some(Job::Connect { ssid, secret, .. }) = tap(&mut u, 300.0, 430.0) else { panic!() };
+        assert_eq!((ssid.as_slice(), secret.as_deref()), (&b"new"[..], Some("password")));
+        u.view.connecting = Some(b"new".to_vec());
+        assert!(tap(&mut u, 300.0, row(1)).is_none()); // one attempt at a time
+        u.view.connecting = None;
+        u.done(b"new".to_vec(), Err(Fail::WrongKey));
+        assert_eq!(u.page, Page::Password { ssid: b"new".to_vec(), text: String::new() });
+        assert_eq!(u.note, Some(("Sai mật khẩu, đã quay lại Home".into(), true)));
+        u.reset();
+        assert!(u.on_status() && u.note.is_none());
+    }
+    #[test]
+    fn a_request_replaces_the_keyboard() {
+        use crate::claude::{Ask, Event};
+        let mut u = ui(vec![], None, &[]);
+        u.set_words(&Words::load());
+        u.open(Page::Chat);
+        tap(&mut u, 200.0, 1220.0);
+        "chaof".chars().for_each(|c| press_key(&mut u, Target::Key(c)));
+        let ask = Ask { id: "a".into(), title: "t".into(), detail: "ls".into(), input: Default::default(), session: None, questions: vec![] };
+        assert!(u.chat.event(0, Event::Ask(Box::new(ask))));
+        u.draw(&mut Screen { w: 720, h: 1280, stride: 2880, buf: vec![0; 2880 * 1280] });
+        assert_eq!(u.target(300.0, 1125.0), Target::Nothing); // too soon after it came up
+        std::thread::sleep(Duration::from_millis(720));
+        assert_eq!(u.target(300.0, 1125.0), Target::Chat(Tap::Allow));
+        assert_eq!(u.target(300.0, 1215.0), Target::Chat(Tap::Deny));
+        assert_eq!(u.chat.ime.as_ref().unwrap().text(), "chào"); // the draft is kept
+    }
+    #[test]
+    fn the_pin_guards_the_chat() {
+        let file = format!("{}/statusd-ui-pin-{}", std::env::temp_dir().display(), std::process::id());
+        let mut u = ui(vec![], None, &[]);
+        u.pin = Pin::new(&file);
+        let digits = |u: &mut Ui, s: &str| {
+            s.chars().for_each(|c| press_key(u, Target::Key(c)));
+            press_key(u, Target::PinOk);
+        };
+        let claude = |u: &mut Ui| tap(u, 300.0, 1200.0);
+        claude(&mut u);
+        digits(&mut u, "123"); // too short
+        digits(&mut u, "1234");
+        digits(&mut u, "1235"); // not the same: from the start
+        assert!(!u.pin.is_set() && !u.on_claude());
+        digits(&mut u, "1234");
+        digits(&mut u, "1234");
+        assert!(u.pin.is_set() && u.on_cli() && u.on_claude());
+        tap(&mut u, 60.0, 70.0);
+        claude(&mut u);
+        assert!(u.on_cli()); // the screen stayed on
+        u.reset(); // it went dark
+        assert!(u.on_status());
+        claude(&mut u);
+        digits(&mut u, "1111");
+        assert!(!u.on_claude() && u.note.is_some());
+        digits(&mut u, "1234");
+        assert!(u.on_cli());
+        std::fs::remove_file(&file).unwrap();
+    }
+    #[test]
+    fn the_terminal_page() {
+        let mut u = ui(vec![], None, &[]);
+        u.set_words(&Words::load());
+        u.open(Page::Cli);
+        // Every place on the page does one thing, with and without the keyboard
+        for typing in [true, false] {
+            u.cli.typing = typing;
+            assert_eq!(u.target(60.0, 40.0), Target::Back);
+            assert_eq!(u.target(550.0, 40.0), Target::Zoom(false));
+            assert_eq!(u.target(650.0, 40.0), Target::Zoom(true));
+            assert_eq!(u.target(360.0, 400.0), Target::Terminal);
+            let y = if typing { 760.0 } else { 1242.0 };
+            assert_eq!(u.target(40.0, y), Target::Special(cli::Key::Esc));
+            assert_eq!(u.target(620.0, y), Target::Special(cli::Key::Right));
+            assert_eq!(u.target(700.0, y), Target::Special(cli::Key::Mic));
+            assert_eq!(u.keys().is_empty(), !typing);
+        }
+        u.cli.typing = true;
+        let mut low = 0f32;
+        for (t, _, r) in u.keys() {
+            assert_eq!(u.target(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0), t);
+            low = low.max(r.1 + r.3);
+        }
+        assert_eq!(low, H);
+        press_key(&mut u, Target::Vi);
+        assert!(!u.cli.ime.as_ref().unwrap().vi && u.chat.ime.as_ref().unwrap().vi);
+        // A drag on the terminal is no tap; an arrow held down repeats, and lifting it does not count
+        u.touch(Touch::Down(300.0, 300.0));
+        u.touch(Touch::Move(300.0, 500.0));
+        u.touch(Touch::Up(300.0, 500.0));
+        assert!(u.cli.typing);
+        u.touch(Touch::Down(500.0, 760.0));
+        assert!(u.repeating());
+        u.touch(Touch::Up(500.0, 760.0));
+        assert!(!u.repeating());
+        u.reset();
+        assert!(u.on_status());
+    }
+    #[test]
+    fn trying_vietnamese() {
+        let mut u = ui(vec![], None, &[]);
+        u.set_words(&Words::load());
+        tap(&mut u, 645.0, 68.0);
+        tap(&mut u, 300.0, 340.0);
+        assert_eq!(u.page, Page::Try);
+        press_key(&mut u, Target::Shift);
+        press_key(&mut u, Target::Key('T'));
+        "ieengs vieetj, ki".chars().for_each(|c| press_key(&mut u, Target::Key(c)));
+        assert_eq!(u.ime.as_ref().unwrap().text(), "Tiếng việt, ki");
+        let (word, r) = (u.offers[0].clone(), u.offer_cells()[0].1);
+        tap(&mut u, r.0 + 20.0, r.1 + 20.0);
+        assert_eq!(u.ime.as_ref().unwrap().text(), format!("Tiếng việt, {word} "));
+        press_key(&mut u, Target::Vi);
+        "aa".chars().for_each(|c| press_key(&mut u, Target::Key(c)));
+        assert!(u.ime.as_ref().unwrap().text().ends_with(" aa"));
+        // Delete held down goes on deleting; lifting the finger does not delete once more
+        let r = u.keys().into_iter().find(|k| k.0 == Target::Delete).unwrap().2;
+        u.touch(Touch::Down(r.0 + 9.0, r.1 + 9.0));
+        assert!(u.repeating() && !u.tick());
+        std::thread::sleep(Duration::from_millis(460));
+        assert!(u.tick() && !u.tick());
+        u.touch(Touch::Up(r.0 + 9.0, r.1 + 9.0));
+        assert!(!u.repeating() && u.ime.as_ref().unwrap().text().ends_with(" a"));
+        u.reset();
+        assert_eq!(u.ime.as_ref().unwrap().text(), "");
+    }
+    #[test]
+    fn filled_boxes_look_the_same() {
+        for (r, rad) in [((4.0, 5.0, 64.0, 110.0), 12.0), ((3.3, 7.6, 91.7, 68.4), 14.0), ((1.0, 2.0, 9.0, 37.0), 2.0), ((5.0, 5.0, 32.0, 5.0), 2.0)] {
+            let mut a = Screen { w: 120, h: 130, stride: 480, buf: vec![0; 480 * 130] };
+            a.clear();
+            let mut b = Screen { w: 120, h: 130, stride: 480, buf: a.buf.clone() };
+            round(&mut a, r, rad, WHITE);
+            let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+            shape(&mut b, r, WHITE, |x, y| {
+                let (qx, qy) = ((x - cx).abs() - r.2 / 2.0 + rad, (y - cy).abs() - r.3 / 2.0 + rad);
+                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+            });
+            assert!(a.buf == b.buf, "{r:?}");
+        }
+    }
+    #[test]
+    fn wrapping() {
+        let f = Ui::new().font.unwrap();
+        let s = "một hai ba bốn năm sáu bảy tám chín mười\n\n".to_string() + &"x".repeat(80);
+        let l = wrap(&f, 38.0, &s, 400.0);
+        assert_eq!(l.concat(), s.replace('\n', ""));
+        assert!(l.iter().all(|l| width(&f, 38.0, l.trim_end()) <= 400.0) && l.contains(&String::new()));
+        assert_eq!(wrap(&f, 38.0, "", 400.0), [""]);
+    }
+    #[test]
+    fn scrolling_is_not_a_tap() {
+        let mut u = ui((0..30).map(|i| net(&format!("n{i}"), Sec::Psk)).collect(), None, &[]);
+        u.open(Page::Wifi);
+        u.touch(Touch::Down(300.0, 900.0));
+        u.touch(Touch::Move(300.0, 500.0));
+        assert!(u.touch(Touch::Up(300.0, 500.0)).is_none());
+        assert_eq!((u.scroll, &u.page), (400.0, &Page::Wifi));
+        assert_eq!(u.target(300.0, LIST_Y + 1.0), Target::Net(3));
+        u.set_view(View::default());
+        assert_eq!(u.scroll, 0.0);
+    }
+}
