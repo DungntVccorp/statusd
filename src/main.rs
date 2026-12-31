@@ -401,10 +401,12 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &ui::Ui) -> std::io::Result<()> {
     let tc = if temp >= 45.0 { RED } else if temp >= 40.0 { YELLOW } else { WHITE };
     let chg = charger_temp().map(|t| format!("  CHG {t:.0} C")).unwrap_or_default(); // the SN2400 charger
     line(sc, &mut y, "TEMP", &format!("{temp:.1} C{chg}"), tc);
-    line(sc, &mut y, "VOLT", &format!("{:.2} V", num(&format!("{BAT}voltage_now")) as f64 / 1e6), WHITE);
+    // Five lines at most here: the button of Claude Code is below.
+    let volt = format!("{:.2} V", num(&format!("{BAT}voltage_now")) as f64 / 1e6);
     if fs::metadata(format!("{BAT}current_now")).is_ok() {
-        let ask = usb_ask().map(|a| format!("  ASK {a}")).unwrap_or_default(); // what chargectl asks the host for
-        line(sc, &mut y, "CURRENT", &format!("{} MA{ask}", num(&format!("{BAT}current_now")) / 1000), WHITE);
+        line(sc, &mut y, "POWER", &format!("{volt}  {} MA", num(&format!("{BAT}current_now")) / 1000), WHITE);
+    } else {
+        line(sc, &mut y, "VOLT", &volt, WHITE);
     }
     let cycles = rd(&format!("{BAT}cycle_count"));
     let cycles = if cycles.is_empty() { cycles } else { format!("  {cycles} CYCLES") };
@@ -413,6 +415,8 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &ui::Ui) -> std::io::Result<()> {
         rd(&format!("{BAT}charge_control_end_threshold")));
     if !lo.is_empty() {
         line(sc, &mut y, "KEEP", &format!("{lo}% - {hi}%"), WHITE); // the charger driver's band
+    } else if let Some(ask) = usb_ask() {
+        line(sc, &mut y, "USB ASK", &ask, WHITE); // without that band: what chargectl asks the host for
     }
     sc.show()
 }

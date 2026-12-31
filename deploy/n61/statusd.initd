@@ -7,6 +7,10 @@ output_log="/var/log/statusd.log"
 error_log="/var/log/statusd.log"
 depend() { after orchard-platform orchard-splash wifi; }
 start_pre() {
+    # statusd draws into fb0 itself: where there is a text console on it, take it off (the dummy console stays).
+    for v in /sys/class/vtconsole/vtcon*; do
+        grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind"
+    done
     # After boot the panel still scans out the boot splash; one blank/unblank switches it to fb0.
     echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null; sleep 1; echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
     # The PIN, the zoom and the learned words; and where Claude Code's hook, run by its user, says that it asks.
