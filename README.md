@@ -1,0 +1,81 @@
+# statusd
+
+The screen of a phone that runs Linux as a small always-on server, drawn straight into `/dev/fb0`: a status page
+(time, network, CPU, RAM, disk, battery), Wi-Fi settings, a keyboard that types Vietnamese, and Claude Code behind a
+PIN. Written in Rust, one static aarch64 program for every phone.
+
+| Phone | `DEVICE` | System | State |
+|---|---|---|---|
+| iPhone 6 (A8, 750x1334) | `n61` | Orchard's Minimal Alpine, `examples/n61-home-server` | the program ran there before it moved to this repository; `install.sh` has not been run yet |
+| VNPT Lotus S3 LTE (MT6753, 720x1280) | `lotuss3` | Nura (postmarketOS), `lotus-s3-nura` | an older status page ran there; this version and its service have not been tried yet |
+
+## Build and install
+
+On a computer with Rust and the `aarch64-unknown-linux-musl` target (`rustup target add aarch64-unknown-linux-musl`):
+
+```sh
+sh package.sh                  # out/statusd/: the program, speech to text, typing tables, services (--no-hear: without speech)
+```
+
+Copy `out/statusd/` to the phone, then there, as root:
+
+```sh
+sh install.sh n61              # or lotuss3
+rc-service statusd restart
+```
+
+The screen turns off 60 s after it came on or was last touched (`--off-after N`, 0 never).
+`statusd --once` draws the status page once; `--type` types stdin as Telex; `--connect SSID` joins a network, with the
+password on stdin.
+
+## The pages
+
+- **The status page** redraws every 5 s while the backlight is on. It leaves out what a phone does not have.
+- **The gear** opens the settings. *Wi-Fi* lists the networks around, joins one with the password typed on the screen
+  keyboard, and goes back to the network before when the new one does not work. *Gõ thử tiếng Việt* is a page to try
+  the keyboard: Telex, with word suggestions.
+- **Claude Code** at the bottom opens the installed `claude` on a terminal with that keyboard, behind a PIN that is
+  asked again whenever the screen went off. statusd is root, but `claude` runs as the user who installed it: statusd
+  starts `/opt/work/start_claude.command`, which changes to the owner of `/opt/work` and reads
+  `CLAUDE_CODE_OAUTH_TOKEN` from `/opt/work/.env` (`STATUSD_CLAUDE` names another program). Install Claude Code as that
+  user, then copy `start_claude.command` to `/opt/work`, owned by that user, with the token in `.env` (mode 600).
+  If that user has `doas` without a password, the PIN is what protects the phone from whoever holds it.
+- **The microphone key** there turns Vietnamese speech into text in Claude's input, on the phone itself: `hear/` records
+  with `arecord` and recognizes with [tinyasr](https://github.com/dkaraush/tinyasr) (12 s of speech took about 2 s on the n61). Without a sound card that records
+  (`/proc/asound/pcm`) the key says "Máy này chưa có micro".
+
+## What the system has to bring
+
+statusd looks up the panel size, the battery, the charger and the cores by itself. These it expects from the phone's own
+setup, outside this repository:
+
+| What | For |
+|---|---|
+| `/usr/local/bin/display on\|off` | turning the screen on and off; the Power key should call the same |
+| `wpa_supplicant` on `wlan0` with `-C /run/wpa_supplicant`, and `udhcpc` with its pid in `/run/udhcpc.wlan0.pid` | the Wi-Fi page; with NetworkManager or iwd in charge of `wlan0` it does not work |
+| `iw` | the network's name and signal on the status page |
+| `usb0` with a `/32` address (LAN) and a `/30` address (link to the host) | the network lines of the status page |
+| `/opt/work`, owned by the user who runs Claude Code | the Claude Code page |
+
+Files of its own: `/usr/local/share/statusd` (typing tables, a font, the speech model), `/var/lib/statusd` (PIN, zoom,
+learned words), `/run/statusd` and `/var/log/statusd.log`.
+
+## Another phone
+
+Add `deploy/DEVICE/statusd.initd`; `install.sh DEVICE` takes it from there. In the program, look a difference up while it
+runs (as `main.rs` does for the battery) rather than asking which phone it is.
+
+## Tests
+
+```sh
+sh test.sh                     # in an Alpine container: needs Docker and an x86_64 computer
+```
+
+## Where it comes from, and its licence
+
+It started as `examples/n61-home-server/statusd` in Orchard, was ported to the Lotus S3, and came back with the pages
+added there. The history up to Orchard's commit 3baac89b is kept.
+
+GPL-3.0-or-later (`LICENSE`), because the keyboard uses the core of [Ngó Sen](https://github.com/ngosen/ngosen).
+`hear/` is a program of its own, Apache-2.0. The typing tables come from Ngó Sen's `data/`, with licences of their own
+next to them there.

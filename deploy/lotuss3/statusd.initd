@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+description="Status page on the screen, with Wi-Fi settings and Claude Code behind a PIN"
+command="/usr/local/sbin/statusd"
+command_background=true
+pidfile="/run/statusd.pid"
+output_log="/var/log/statusd.log"
+error_log="/var/log/statusd.log"
+depend() { after acpid ntpd local; }
+start_pre() {
+    # The text console (fbcon) also draws into fb0: take it off, so only statusd draws.
+    for v in /sys/class/vtconsole/vtcon*; do
+        grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind"
+    done
+    /usr/local/bin/display on >/dev/null
+    # The PIN, the zoom and the learned words; and where Claude Code's hook, run by its user, says that it asks.
+    mkdir -p /var/lib/statusd /run/statusd
+    chown "$(stat -c %U /opt/work 2>/dev/null || echo root)" /run/statusd
+    return 0
+}
+stop_post() {
+    # Give the screen back to the console.
+    for v in /sys/class/vtconsole/vtcon*; do
+        grep -q "frame buffer" "$v/name" 2>/dev/null && echo 1 > "$v/bind"
+    done
+    return 0
+}

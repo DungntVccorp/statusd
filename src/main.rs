@@ -1,9 +1,9 @@
-//! statusd: draws a status page (time, IP, Wi-Fi, CPU, RAM, disk, battery) on the iPhone 6 screen.
+//! statusd: draws a status page (time, IP, Wi-Fi, CPU, RAM, disk, battery) on the screen of a phone that runs Linux.
 //!
-//! The Wi-Fi settings, the keyboard and the Claude Code page come from the VNPT Lotus S3 port of this program
-//! (pmaports, device/testing/lotuss3-statusd), brought back here. The pages are laid out for 720x1280; the
-//! iPhone 6 panel (750x1334 XRGB8888) shows them in its middle. The system has no text console, so text goes
-//! straight into /dev/fb0; the status page uses a built-in 5x7 font.
+//! One program for every phone: what a phone has (panel size, battery, charger, Wi-Fi) is looked up while it runs,
+//! and what differs in the system around it is in deploy/. The pages are laid out for 720x1280, the VNPT Lotus S3's
+//! panel; a larger one, like the iPhone 6's (750x1334), shows them in its middle. Text goes straight into /dev/fb0
+//! (XRGB8888), without a text console; the status page uses a built-in 5x7 font.
 //! It redraws every EVERY seconds, and only while the backlight is on (display on/off, Power key),
 //! and turns the screen off OFF_AFTER (60) seconds after it came on or was last touched: statusd --off-after N, 0 never.
 //! Runs as the statusd service: rc-service statusd stop|start. Upper case only.
@@ -12,8 +12,8 @@
 //! The gear (top right) opens the settings: ui.rs has the pages, wifi.rs talks to wpa_supplicant.
 //! The button at the bottom opens Claude Code behind a PIN: cli.rs has the page, pty.rs runs it, pin.rs the PIN.
 //! Claude Code runs as the user who installed it, through /opt/work/start_claude.command (STATUSD_CLAUDE names another program).
-//! hear.rs lets the user talk to it: a program of its own, hear/, turns speech into text. It needs a microphone,
-//! which this phone does not have under Linux yet (no sound card): until then the key only says so.
+//! hear.rs lets the user talk to it: a program of its own, hear/, turns speech into text. It needs a microphone
+//! that Linux knows (a sound card that records): without one the key only says so.
 //! The older chat page (chat.rs, claude.rs) opens instead with STATUSD_CHAT=1.
 //! ime.rs types Vietnamese, with the core of Ngó Sen (https://github.com/ngosen/ngosen), GPL-3.0-or-later,
 //! which makes the whole program GPL-3.0-or-later. statusd --type types stdin as Telex, to see what comes out.
