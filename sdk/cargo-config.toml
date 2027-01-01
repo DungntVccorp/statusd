@@ -1,0 +1,10 @@
+# Cho mọi app trong /opt/work/apps. Một việc một lúc: máy có ít RAM và nóng nhanh.
+[build]
+jobs = 1
+target-dir = ".target" # chung cho mọi app, nên thư viện chỉ build một lần
+
+[profile.release]
+opt-level = 2
+codegen-units = 1
+panic = "abort"
+strip = true

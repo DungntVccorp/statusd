@@ -1,6 +1,7 @@
-//! A page with a program on a terminal, drawn as it is: the installed `claude`, or a shell. Nothing here depends on what
+//! A page with a program on a terminal, drawn as it is: the installed `claude`, a shell, or an app (apps.rs). Nothing here depends on what
 //! it shows, so it can be updated freely; only the dot on Claude's icon takes hints from its title and a hook.
 //! pty.rs runs it, ui.rs has the keyboard and the PIN.
+use crate::apps::{self, Entry};
 use crate::claude::{DIR, HOME, PATH};
 use crate::hear::{self, Hear};
 use crate::ime::{Ime, Words};
@@ -14,7 +15,6 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb as Rgb8};
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -32,51 +32,45 @@ const ASKS: &str = "/run/statusd/claude.ask";
 const START: &str = "/opt/work/start_claude.command";
 
 /// What runs on the page.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Program {
     Claude,
     Shell,
+    Own(Option<Box<Entry>>), // None: no app is open
 }
 
 impl Program {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &str {
         match self {
             Program::Claude => "Claude Code",
             Program::Shell => "Terminal",
+            Program::Own(e) => e.as_ref().map_or("", |e| &e.name),
         }
     }
 
-    fn command(self, ask_file: &str) -> Result<Command, String> {
+    fn command(&self, ask_file: &str) -> Result<Command, String> {
         let mut c = match self {
             Program::Claude => {
                 let hook = format!(r#"{{"hooks":{{"PermissionRequest":[{{"hooks":[{{"type":"command","command":": > {ask_file}"}}]}}]}}}}"#);
                 let mut c = Command::new(std::env::var("STATUSD_CLAUDE").unwrap_or(START.into()));
                 c.args(["--settings", &hook]).env("HOME", HOME).env("SHELL", "/bin/sh").current_dir(DIR);
+                apps::child(&mut c, b"0", false);
                 c
             }
             Program::Shell => {
-                let uid = fs::metadata(DIR).map_err(|e| format!("{DIR}: {e}"))?.uid();
-                let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-                shell(&user(&passwd, uid).ok_or(format!("{DIR} phải thuộc một user thường"))?)
+                let mut c = apps::as_user(LINE)?;
+                apps::child(&mut c, b"0", false);
+                c
             }
+            Program::Own(e) => e.as_ref().ok_or("không có app nào")?.command()?,
         };
         c.env("PATH", PATH).env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("LANG", "C.UTF-8");
         Ok(c)
     }
 }
 
-/// The name of the user with this number, but not root.
-fn user(passwd: &str, uid: u32) -> Option<String> {
-    let of = |l: &str| Some((l.split(':').next()?.to_string(), l.split(':').nth(2)?.parse::<u32>().ok()?));
-    passwd.lines().filter_map(of).find(|u| u.1 == uid && uid != 0).map(|u| u.0)
-}
-
 /// The user's own shell in their home directory. Not a login shell: /etc/profile would set another PATH, without claude.
-fn shell(user: &str) -> Command {
-    let mut c = Command::new("su");
-    c.args(["-c", "cd; exec \"$SHELL\"", user]).current_dir("/"); // BusyBox takes options after the name for its own
-    c
-}
+const LINE: &str = "cd; exec \"$SHELL\"";
 
 const CELLS: [usize; 6] = [12, 13, 15, 16, 18, 20]; // cell widths: 60, 55, 48, 45, 40, 36 columns
 const TOP: f32 = 92.0; // below the header
@@ -384,7 +378,8 @@ pub struct Cli {
 impl Cli {
     pub fn new(program: Program, file: &str) -> Cli {
         let zoom = fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()).filter(|z| *z < CELLS.len()).unwrap_or(2);
-        let mut c = Cli { program, tell: None, run: 0, pty: None, model: Model::new(Size(1, 1)), face: None, file: file.into(), zoom, ime: None, telex: program == Program::Claude,
+        let telex = program == Program::Claude;
+        let mut c = Cli { program, tell: None, run: 0, pty: None, model: Model::new(Size(1, 1)), face: None, file: file.into(), zoom, ime: None, telex,
             sent: String::new(), ctrl: false, typing: true, visible: false, dragged: 0, silent: true, ended: None, working: false, asks: false, ask_file: ASKS.into(), unread: false,
             tell_heard: None, hear_run: 0, hear: None, level: None, reading: false, heard: String::new(), note: None };
         let (w, h) = c.size();
@@ -392,9 +387,35 @@ impl Cli {
         c
     }
 
-    /// The pages there are; CLAUDE and SHELL are their places.
-    pub fn all() -> [Cli; 2] {
-        [Cli::new(Program::Claude, ZOOM), Cli::new(Program::Shell, &format!("{ZOOM}.shell"))]
+    /// The pages there are; CLAUDE, SHELL and OWN are their places.
+    pub fn all() -> [Cli; 3] {
+        let more = |p, name| Cli::new(p, &format!("{ZOOM}.{name}"));
+        let mut all = [Cli::new(Program::Claude, ZOOM), more(Program::Shell, "shell"), more(Program::Own(None), "app")];
+        all.iter_mut().for_each(Cli::end);
+        all
+    }
+
+    /// What show() starts from now on.
+    pub fn set_app(&mut self, e: Entry) {
+        self.end();
+        self.program = Program::Own(Some(Box::new(e)));
+    }
+
+    /// Unlike Claude and the shell, an app ends when its page is left; so does the memory this page took.
+    pub fn end(&mut self) {
+        if let Program::Own(app) = &mut self.program {
+            *app = None;
+            self.run += 1; // what it still says does not count
+            (self.pty, self.ended, self.model) = (None, None, Model::new(Size(1, 1)));
+            self.forget();
+            (self.typing, self.telex) = (true, false);
+            if let Some(i) = &mut self.ime {
+                i.set_vi(false);
+            }
+            if let Some(f) = &mut self.face {
+                f.cells = HashMap::new();
+            }
+        }
     }
 
     /// The word lists are loaded, or go again (None). Commands are no Vietnamese, so the shell starts without Telex.
@@ -1126,12 +1147,10 @@ mod tests {
     }
     #[test]
     fn a_shell() {
-        let passwd = "root:x:0:0:root:/root:/bin/sh\nbad\ntablet:x:1000:1000::/home/tablet:/bin/bash\n";
-        assert_eq!((user(passwd, 1000).as_deref(), user(passwd, 0), user(passwd, 7)), (Some("tablet"), None, None));
         let mut c = Cli::new(Program::Shell, "/nonexistent/zoom");
         c.ask_file = format!("{}/statusd-shell-ask-{}", std::env::temp_dir().display(), std::process::id());
         let (tx, rx) = mpsc::channel();
-        c.pty = Some(Pty::start(shell("root"), (48, 20), move |e| tx.send((0, e)).is_ok()).unwrap());
+        c.pty = Some(Pty::start(apps::su("root", LINE), (48, 20), move |e| tx.send((0, e)).is_ok()).unwrap());
         // BusyBox's shell asks where the cursor is after each prompt and loses what is typed before the answer:
         // wait until it has nothing more to say
         let prompt = |c: &mut Cli, what: &str| {

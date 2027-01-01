@@ -1,5 +1,5 @@
-//! statusd: the home screen of a phone that runs Linux as a small server: a grid of apps, for now Settings, Claude Code
-//! and a terminal.
+//! statusd: the home screen of a phone that runs Linux as a small server: a grid of apps. Settings, Claude Code and a
+//! terminal are its own.
 //!
 //! One program for every phone: what a phone has (panel size, battery, charger, Wi-Fi) is looked up while it runs,
 //! and what differs in the system around it is in deploy/. The pages are laid out for 720x1280, the VNPT Lotus S3's
@@ -8,6 +8,8 @@
 //! home.rs has the home screen. It is looked at every EVERY seconds, drawn when something changed, and only while the
 //! backlight is on (display on/off, Power key). statusd turns the screen off OFF_AFTER (60) seconds after it came on or
 //! was last touched: statusd --off-after N, 0 never.
+//! Apps can be added while it runs: apps.rs finds them in /opt/work/apps, window.rs runs those that draw themselves.
+//! statusd --try DIRECTORY runs one without the screen (trial.rs). sdk/HUONG-DAN.md tells how to write one.
 //! Runs as the statusd service: rc-service statusd stop|start.
 //! Build on another computer: cargo build --release (static aarch64 musl binary).
 //!
@@ -24,6 +26,7 @@
 //! which makes the whole program GPL-3.0-or-later. statusd --type types stdin as Telex, to see what comes out.
 //! statusd --connect SSID does the same from a shell, with the password (or 64 digit key) on stdin.
 
+mod apps;
 mod chat;
 mod claude;
 mod cli;
@@ -34,8 +37,10 @@ mod map;
 mod pin;
 mod pty;
 mod touch;
+mod trial;
 mod ui;
 mod wifi;
+mod window;
 
 use std::fs;
 use std::io::Read;
@@ -50,6 +55,7 @@ const CHAT_OFF_AFTER: Duration = Duration::from_secs(5 * 60); // the same on the
 const REDRAW: Duration = Duration::from_millis(120); // while text streams in, at most this often
 const ECHO: Duration = Duration::from_millis(30); // the same while keys are typed
 const OFF_AFTER: u64 = 60; // seconds the screen stays on, unless --off-after says otherwise
+const WAITING: usize = 64; // messages for the main loop, up to 32 KB each
 const FB: &str = "/dev/fb0";
 const S: &str = "/sys/class/graphics/fb0/";
 const BAT: &str = "/sys/class/power_supply/battery/";
@@ -170,6 +176,11 @@ impl Screen {
         self.buf.resize(self.stride * self.h, 0);
         let (w, h) = (self.stride / 4, self.h);
         self.rect(0, 0, w, h, BG);
+    }
+
+    /// Nothing from line y on, up to another.
+    fn blank(&mut self, y: usize, to: usize) {
+        self.rect(0, y, self.stride / 4, to - y, BG);
     }
 
     fn text(&mut self, mut x: usize, y: usize, s: &str, c: Rgb, scale: usize) {
@@ -469,6 +480,7 @@ enum Msg {
     Claude(u32, claude::Event),
     Cli(usize, u32, pty::Event), // first the place in Ui::cli
     Hear(usize, u32, hear::Event),
+    Own(u32, window::Event),
 }
 
 fn display(s: &str) {
@@ -478,6 +490,14 @@ fn display(s: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1));
+    // First: its steps have names of their own, --type among them
+    if let Some(dir) = opt("--try") {
+        if let Err(e) = trial::run(dir, &args) {
+            eprintln!("statusd --try: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(ssid) = opt("--connect") {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);
@@ -519,7 +539,9 @@ fn main() {
     }
     // --off-after N: turn the screen off N seconds after it came on (Power key, touch, boot) or was last touched; 0 never.
     let off_after = Duration::from_secs(opt("--off-after").and_then(|v| v.parse().ok()).unwrap_or(OFF_AFTER));
-    let (tx, rx) = mpsc::channel();
+    // Who says more than is heard here waits, so that an app that never stops talking takes no memory. Nothing on this
+    // thread may send to it.
+    let (tx, rx) = mpsc::sync_channel(WAITING);
     let t = tx.clone();
     // Fingers come in panel pixels; the pages start at the margin.
     let (panel, margin) = PANEL.get().map_or(((sc.w, sc.h), (0.0, 0.0)), |p| ((p.w, p.h), (p.x as f32, p.y as f32)));
@@ -531,6 +553,12 @@ fn main() {
         let (t, h) = (tx.clone(), tx.clone());
         c.listen(std::sync::Arc::new(move |run, e| t.send(Msg::Cli(i, run, e)).is_ok()),
             std::sync::Arc::new(move |run, e| h.send(Msg::Hear(i, run, e)).is_ok()));
+    }
+    let t = tx.clone();
+    ui.listen(std::sync::Arc::new(move |run, e| t.send(Msg::Own(run, e)).is_ok()));
+    // When memory runs out the kernel ends something else first: everything here would go with statusd
+    if let Err(e) = fs::write("/proc/self/oom_score_adj", "-800") {
+        eprintln!("statusd: oom_score_adj: {e}");
     }
     let jobs = wifi::spawn(move |e| tx.send(Msg::Wifi(e)).is_ok());
 
@@ -551,7 +579,8 @@ fn main() {
         }
         dirty |= ui.counting();
         let first = rx.recv_timeout(Duration::from_millis(if ui.repeating() || streamed { 30 } else { 1000 })).ok();
-        for m in first.into_iter().chain(rx.try_iter()) {
+        // Not all there are: with one that talks all the time that would never end
+        for m in first.into_iter().chain(rx.try_iter().take(WAITING)) {
             match m {
                 Msg::Touch(t) => {
                     let t = t.less(margin.0, if ui.on_home() { 0.0 } else { margin.1 });
@@ -560,7 +589,7 @@ fn main() {
                         display("on");
                         waking = true; // this touch only wakes the screen
                     }
-                    if !waking {
+                    if !waking && !ui.give(t) {
                         let look = ui.look();
                         if let Some(j) = ui.touch(t) {
                             let _ = jobs.send(j);
@@ -591,6 +620,7 @@ fn main() {
                     ui.hear_event(i, run, e);
                     streamed |= ui.on_cli();
                 }
+                Msg::Own(run, e) => streamed |= ui.own_event(run, e),
                 Msg::Words(w) => {
                     ui.set_words(Some(&w));
                     dirty = true;
@@ -620,7 +650,7 @@ fn main() {
             std::thread::spawn(move || t.send(Msg::Words(ime::Words::load())));
         }
         let due = drawn.elapsed() >= every;
-        let gap = if ui.on_cli() && used.elapsed() < Duration::from_secs(1) { ECHO } else { REDRAW };
+        let gap = if ui.on_own() || ui.on_cli() && used.elapsed() < Duration::from_secs(1) { ECHO } else { REDRAW };
         if streamed && (!on || shown.elapsed() >= gap) {
             streamed = false;
             dirty = true;
@@ -654,7 +684,7 @@ fn main() {
                 }
             }
         }
-        let off = if ui.on_claude() { off_after.max(CHAT_OFF_AFTER) } else { off_after };
+        let off = if ui.lasting() { off_after.max(CHAT_OFF_AFTER) } else { off_after };
         if !off_after.is_zero() && used.elapsed() >= off && ui.view.connecting.is_none() {
             display("off");
         }

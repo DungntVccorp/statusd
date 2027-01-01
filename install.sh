@@ -38,6 +38,22 @@ if [ -f "$here/hear" ]; then
     apk add alsa-utils || true
 fi
 
+# What apps are made with on the phone, and how (sdk/HUONG-DAN.md): for the user Claude Code runs as, and put there as
+# that user, who can change all of it. Rust itself is 500 MB and only for who wants it: doas apk add rust cargo
+work=/opt/work
+owner=$(stat -c %U "$work" 2>/dev/null || true)
+if [ -n "$owner" ] && [ "$owner" != root ]; then
+    tar -C "$here" -cf - sdk | su -s /bin/sh -c "set -e; umask 022
+        mkdir -p $work/apps/.cargo $work/.claude/skills/tao-app
+        cd $work/apps
+        rm -rf .sdk.new; mkdir .sdk.new; tar -xf - -C .sdk.new
+        cp .sdk.new/sdk/cargo-config.toml .cargo/config.toml
+        cp .sdk.new/sdk/skill/SKILL.md $work/.claude/skills/tao-app/SKILL.md
+        rm -rf .sdk; mv .sdk.new/sdk .sdk; rmdir .sdk.new" "$owner"
+else
+    echo "install: $work does not belong to a user, so no apps can be made on the phone" >&2
+fi
+
 # What only one phone needs
 case "$device" in
     # Minimal Alpine's touch keyboard for the console would draw over statusd, which has its own

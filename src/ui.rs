@@ -1,6 +1,8 @@
 //! The pages: the home screen (drawn by home.rs), settings, the wifi list, the password keyboard, a page to try
 //! Vietnamese typing, the header of the information page (main.rs draws the rest), the PIN, and the frame and keyboard
-//! of Claude Code and the terminal (cli.rs) and of the older chat page (chat.rs). Portrait, 720 wide.
+//! of Claude Code and the terminal (cli.rs), of the older chat page (chat.rs) and of the apps (apps.rs) that draw
+//! themselves (window.rs). Portrait, 720 wide.
+use crate::apps::{self, Apps, Entry};
 use crate::chat::{Chat, Tap};
 use crate::cli::{self, Cli};
 use crate::home::{self, App, Bar};
@@ -9,6 +11,7 @@ use crate::map::Map;
 use crate::pin::{self, Pin};
 use crate::touch::Touch;
 use crate::wifi::{good_secret, Fail, Job, Net, Sec, View};
+use crate::window::{self, Window};
 use crate::{Rgb, Screen, BG, BLUE, GREEN, GREY, RED, TRACK, WHITE};
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::cell::RefCell;
@@ -17,6 +20,7 @@ use std::time::{Duration, Instant};
 
 pub const CLAUDE: usize = 0; // places in Ui::cli
 pub const SHELL: usize = 1;
+pub const OWN: usize = 2; // for the app that is open
 const FONT: &str = "/usr/share/fonts/inter/InterVariable.ttf";
 pub const W: f32 = 720.0;
 pub const H: f32 = 1280.0;
@@ -57,6 +61,7 @@ enum Page {
     Try,
     Pin { app: App, first: Option<String>, text: String }, // app: what it opens; first: a new PIN, to be typed again
     Cli(usize), // the place in Ui::cli
+    Own, // the app in Ui::window
     Chat,
     Sessions,
 }
@@ -67,6 +72,7 @@ enum Target {
     PinOk,
     Chat(Tap),
     Terminal,
+    Again,
     Special(cli::Key),
     Zoom(bool), // true: larger
     Back,
@@ -118,7 +124,11 @@ pub struct Ui {
     ime: Option<Ime>, // None until the word lists are loaded
     asked: bool, // they are being loaded
     offers: Vec<String>,
-    pub cli: [Cli; 2], // CLAUDE and SHELL
+    pub cli: [Cli; 3], // CLAUDE, SHELL and OWN
+    pub apps: Apps,
+    window: Option<Window>,
+    tell: Option<window::Tell>,
+    runs: u32, // of windows
     pub chat: Chat,
     old: bool, // Claude's icon opens the chat page: STATUSD_CHAT=1
     pin: Pin,
@@ -152,14 +162,21 @@ impl Ui {
             eprintln!("statusd: no {FONT}, so only the information page");
         }
         let page = front(&font);
+        let mut apps = Apps::new(apps::DIR);
+        apps.look();
         Ui { font, page, bar: Bar::default(), view: View::default(), note: None, layer: Layer::Letters, shift: Shift::Off,
             show: false, scroll: 0.0, held: Target::Nothing, from: None, repeat: None, ime: None, asked: false, offers: Vec::new(),
-            cli: Cli::all(), chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
+            cli: Cli::all(), apps, window: None, tell: None, runs: 0, chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
+    }
+
+    pub fn listen(&mut self, tell: window::Tell) {
+        self.tell = Some(tell);
     }
 
     /// A page with a keyboard is open and there are no word lists yet: load them. They take some 10 MB, so not before.
     pub fn wants_words(&mut self) -> bool {
-        let want = matches!(self.page, Page::Try | Page::Chat | Page::Cli(_)) && self.ime.is_none() && !self.asked;
+        let keys = matches!(self.page, Page::Try | Page::Chat | Page::Cli(_)) || self.window.as_ref().is_some_and(|w| w.keyboard);
+        let want = keys && self.ime.is_none() && !self.asked;
         self.asked |= want;
         want
     }
@@ -176,7 +193,17 @@ impl Ui {
         match self.page { Page::Chat => self.chat.ime.as_mut(), Page::Cli(i) => self.cli[i].ime.as_mut(), _ => self.ime.as_mut() }
     }
 
-    /// Claude's pages and the terminal: the screen stays on longer.
+    /// An app that draws itself.
+    pub fn on_own(&self) -> bool {
+        self.page == Page::Own
+    }
+
+    /// A page to read and wait on: the screen stays on longer.
+    pub fn lasting(&self) -> bool {
+        self.on_claude() || self.on_own()
+    }
+
+    /// Claude's pages and the terminal.
     pub fn on_claude(&self) -> bool {
         self.on_cli() || self.on_chat()
     }
@@ -233,9 +260,11 @@ impl Ui {
         self.open(Page::Info);
     }
 
-    /// The home screen shows an older time, Wi-Fi or battery.
-    pub fn stale(&self) -> bool {
-        self.on_home() && self.bar != Bar::now(self.view.current.is_some())
+    /// The home screen shows an older time, Wi-Fi or battery, or other apps than there are.
+    pub fn stale(&mut self) -> bool {
+        // Not under a finger: the icon would move away from it
+        let apps = self.on_home() && self.held == Target::Nothing && self.apps.look();
+        self.on_home() && (apps || self.bar != Bar::now(self.view.current.is_some()))
     }
 
     /// Back to the home screen; forgets a typed password and asks for the PIN again.
@@ -252,6 +281,16 @@ impl Ui {
     }
 
     fn open(&mut self, p: Page) {
+        // An app ends when its page is left
+        if p != Page::Own {
+            self.window = None;
+        }
+        if p != Page::Cli(OWN) {
+            self.cli[OWN].end();
+        }
+        if p == Page::Home {
+            self.apps.look();
+        }
         self.page = p;
         self.layer = Layer::Letters;
         self.shift = Shift::Off;
@@ -272,7 +311,87 @@ impl Ui {
             App::Claude if self.old => Page::Chat,
             App::Claude => Page::Cli(CLAUDE),
             App::Terminal => Page::Cli(SHELL),
+            App::Own(_) => match a.entry(&self.apps.list).cloned() {
+                Some(e) => return self.launch(e),
+                None => Page::Home, // it is gone
+            },
         });
+    }
+
+    /// Starts an app. One whose app.json is wrong has a page too: it says so.
+    pub fn launch(&mut self, e: Entry) {
+        if e.terminal && e.wrong.is_none() {
+            self.cli[OWN].set_app(e);
+            return self.open(Page::Cli(OWN));
+        }
+        self.open(Page::Own);
+        self.runs += 1;
+        self.window = self.tell.clone().map(|t| Window::start(e, self.runs, t));
+    }
+
+    /// The app that is open.
+    pub fn window(&mut self) -> Option<&mut Window> {
+        self.window.as_mut()
+    }
+
+    /// True: the finger is for the app that is open, and nothing here changes.
+    pub fn give(&mut self, t: Touch) -> bool {
+        self.window.as_mut().is_some_and(|w| w.touch(t))
+    }
+
+    /// The app said something. True: the page has to be drawn.
+    pub fn own_event(&mut self, run: u32, e: window::Event) -> bool {
+        let keys = matches!(e, window::Event::Keyboard(_));
+        let Some(w) = self.window.as_mut() else { return false };
+        if !w.event(run, e) {
+            return false;
+        }
+        let done = w.ended.as_ref().is_some_and(|why| why.is_empty());
+        if keys {
+            (self.layer, self.shift) = (Layer::Letters, Shift::Off);
+            self.offers.clear();
+            if let Some(i) = &mut self.ime {
+                i.clear();
+            }
+        }
+        if done {
+            self.open(Page::Home);
+        }
+        true
+    }
+
+    /// A key for the app. Telex works on what was typed since the last Enter; the app is told what changes.
+    fn own_key(&mut self, t: Target) {
+        let Some(w) = self.window.as_mut() else { return };
+        match (t, &mut self.ime) {
+            (Target::Key('\n'), ime) => {
+                if let Some(i) = ime {
+                    i.finish();
+                    w.text(&i.text());
+                    i.clear();
+                }
+                w.enter();
+            }
+            (Target::Key(c), None) => w.letter(c),
+            (Target::Key(c), Some(i)) => {
+                i.key(c);
+                w.text(&i.text());
+            }
+            (Target::Delete, Some(i)) if !i.text().is_empty() => {
+                i.backspace();
+                w.text(&i.text());
+            }
+            (Target::Delete, _) => w.erase(),
+            (Target::Offer(n), Some(i)) => {
+                i.pick(n);
+                w.text(&i.text());
+            }
+            _ => {}
+        }
+        self.offers = self.ime.as_mut().map(|i| i.suggestions()).unwrap_or_default();
+        if self.shift == Shift::Once && matches!(t, Target::Key(_)) {
+            self.shift = Shift::Off;
+        }
     }
 
     /// The PIN was typed.
@@ -330,7 +449,9 @@ impl Ui {
     fn target(&self, x: f32, y: f32) -> Target {
         let t = |r, t| inside(r, x, y).then_some(t);
         match &self.page {
-            Page::Home => home::app_at(x, y).map(Target::App),
+            Page::Home => home::app_at(&self.apps.list, x, y).map(Target::App),
+            Page::Own => t(BACK_CLI, Target::Back).or((self.stopped() && y >= window::TOP as f32).then_some(Target::Again))
+                .or_else(|| self.key_at(x, y)).or_else(|| self.offer_at(x, y)),
             Page::Info => t(BACK, Target::Back),
             Page::Pin { .. } => t(BACK, Target::Back).or_else(|| self.key_at(x, y)),
             Page::Cli(i) => t(BACK_CLI, Target::Back).or(t(cli::SMALLER, Target::Zoom(false))).or(t(cli::LARGER, Target::Zoom(true)))
@@ -352,11 +473,19 @@ impl Ui {
         }.unwrap_or(Target::Nothing)
     }
 
+    /// The app ended by itself, or could not start.
+    fn stopped(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.ended.is_some())
+    }
+
     fn keys(&self) -> Vec<(Target, String, Rect)> {
         let vi = match self.page {
             Page::Pin { .. } => return pinpad(),
             Page::Try => self.ime.as_ref().map(|i| i.vi),
             Page::Chat => self.chat.ime.as_ref().map(|i| i.vi),
+            Page::Own if self.window.as_ref().is_some_and(|w| w.keyboard) =>
+                return keys(self.layer, self.shift, self.ime.as_ref().map(|i| i.vi).or(Some(false)), (cli::KEYS_Y, cli::KEY_H)),
+            Page::Own => return Vec::new(),
             Page::Cli(i) if !self.cli[i].typing => return Vec::new(),
             Page::Cli(i) => return keys(self.layer, self.shift, self.cli[i].ime.as_ref().map(|i| i.vi).or(Some(false)), (cli::KEYS_Y, cli::KEY_H)),
             _ => None,
@@ -375,7 +504,11 @@ impl Ui {
     /// The suggested words that fit in their row.
     fn offer_cells(&self) -> Vec<(usize, Rect)> {
         let Some(f) = &self.font else { return Vec::new() };
-        let (y, h) = if self.on_cli() { (cli::OFFERS_Y, cli::OFFERS_H) } else { (OFFERS_Y, OFFERS_H) };
+        let (y, h) = match self.page {
+            Page::Cli(_) => (cli::OFFERS_Y, cli::OFFERS_H),
+            Page::Own => (cli::KEYS_Y - cli::OFFERS_H, cli::OFFERS_H),
+            _ => (OFFERS_Y, OFFERS_H),
+        };
         if self.on_cli() && !self.cli[self.at()].typing {
             return Vec::new();
         }
@@ -431,8 +564,19 @@ impl Ui {
 
     fn press(&mut self, t: Target) -> Option<Job> {
         match t {
-            Target::App(app) if self.unlocked || !app.guarded() => self.open_app(app),
-            Target::App(app) => self.open(Page::Pin { app, first: None, text: String::new() }),
+            Target::App(app) => {
+                self.apps.look(); // what it is now counts, not what was drawn
+                if self.unlocked || !app.guarded(&self.apps.list) {
+                    self.open_app(app);
+                } else {
+                    self.open(Page::Pin { app, first: None, text: String::new() });
+                }
+            }
+            Target::Again => {
+                let app = App::Own(self.window.as_ref()?.app.id);
+                return self.press(Target::App(app));
+            }
+            Target::Key(_) | Target::Delete | Target::Offer(_) if self.on_own() => self.own_key(t),
             Target::PinOk => self.enter_pin(),
             Target::Terminal => self.cli[self.at()].tap(),
             Target::Zoom(larger) => self.cli[self.at()].zoom(larger),
@@ -581,6 +725,9 @@ impl Ui {
     }
 
     pub fn draw(&mut self, sc: &mut Screen) {
+        if self.on_own() {
+            return self.draw_own(sc);
+        }
         sc.clear();
         if self.on_home() {
             self.bar = Bar::now(self.view.current.is_some());
@@ -597,16 +744,17 @@ impl Ui {
         let title = match &self.page {
             Page::Home => {
                 let held = match self.held { Target::App(a) => Some(a), _ => None };
-                return home::draw(sc, f, &self.bar, held, self.news());
+                return home::draw(sc, f, &self.bar, &self.apps.list, held, self.news());
             }
             Page::Info => "Thông tin máy".into(),
+            Page::Own => String::new(),
             Page::Cli(i) => {
                 self.cli[*i].draw(sc, f, match self.held { Target::Special(k) => Some(k), _ => None });
                 self.draw_offers(sc, f);
                 self.draw_keys(sc, f);
                 String::new()
             }
-            Page::Pin { app, .. } => app.name().into(),
+            Page::Pin { app, .. } => app.name(&self.apps.list).into(),
             Page::Chat => {
                 self.chat.draw(sc, f, held);
                 if self.chat.typing {
@@ -701,7 +849,39 @@ impl Ui {
                 }
                 self.draw_keys(sc, f);
             }
-            Page::Home | Page::Info => {}
+            Page::Home | Page::Info | Page::Own => {}
+        }
+    }
+
+    /// The header, and below it the picture of the app; it stays in sc until there is a new one.
+    fn draw_own(&mut self, sc: &mut Screen) {
+        let (Some(f), Some(w)) = (&self.font, &mut self.window) else { return sc.clear() };
+        if !w.painted || sc.buf.is_empty() {
+            sc.clear();
+        }
+        let (there, low) = (w.paint(sc), w.keyboard.then(|| window::TOP + w.height()));
+        sc.blank(0, window::TOP);
+        text(sc, f, 34.0, 72.0, 72.0, "‹", if self.held == Target::Back { WHITE } else { BLUE });
+        text(sc, f, 100.0, 64.0, 40.0, &fit(f, 40.0, &w.app.name, 580.0), WHITE);
+        if let Some(why) = &w.ended {
+            centered(sc, f, W / 2.0, 200.0, 40.0, if w.app.wrong.is_some() { "app.json có lỗi" } else { "App đã dừng" }, WHITE);
+            let mut y = 260.0;
+            for (s, px, c) in [(why, 30.0, RED), (&w.log(), 24.0, GREY)] {
+                for l in wrap(f, px, s, W - 80.0).iter().take(16) {
+                    text(sc, f, 40.0, y, px, l, c);
+                    y += px * 1.4;
+                }
+                y += 20.0;
+            }
+            round(sc, (180.0, 1120.0, 360.0, 96.0), 20.0, if self.held == Target::Again { PRESSED } else { PANEL });
+            centered(sc, f, W / 2.0, 1180.0, 34.0, "Chạm để mở lại", WHITE);
+        } else if !there {
+            centered(sc, f, W / 2.0, 640.0, 34.0, "Đang mở…", GREY);
+        }
+        if let Some(y) = low {
+            sc.blank(y, H as usize);
+            self.draw_offers(sc, f);
+            self.draw_keys(sc, f);
         }
     }
 
@@ -1003,13 +1183,13 @@ mod tests {
         assert!(u.touch(Touch::Down(x, y)).is_none());
         u.touch(Touch::Up(x, y))
     }
-    fn place(a: App) -> (f32, f32) {
+    fn place(own: &[Entry], a: App) -> (f32, f32) {
         let all = (0..H as i32).step_by(20).flat_map(|y| (0..W as i32).step_by(20).map(move |x| (x as f32, y as f32)));
-        all.filter(|p| home::app_at(p.0, p.1) == Some(a)).nth(20).unwrap()
+        all.filter(|p| home::app_at(own, p.0, p.1) == Some(a)).nth(20).unwrap()
     }
     fn open_app(u: &mut Ui, a: App) {
         assert!(u.on_home());
-        let (x, y) = place(a);
+        let (x, y) = place(&u.apps.list, a);
         assert!(tap(u, x, y).is_none());
     }
     fn press_key(u: &mut Ui, t: Target) {
@@ -1063,7 +1243,7 @@ mod tests {
         back(&mut u);
         assert!(u.on_home() && !u.on_claude());
         // A finger that leaves the icon opens nothing, wherever it lifts
-        let (a, b) = (place(App::Settings), place(App::Claude));
+        let (a, b) = (place(&[], App::Settings), place(&[], App::Claude));
         for to in [b, (a.0, 1200.0)] {
             u.touch(Touch::Down(a.0, a.1));
             u.touch(Touch::Move(to.0, to.1));
@@ -1226,6 +1406,112 @@ mod tests {
         assert!(!u.repeating());
         u.reset();
         assert!(u.on_home());
+    }
+    /// Takes what the apps say until it is so.
+    fn until(u: &mut Ui, rx: &std::sync::mpsc::Receiver<(u32, window::Event)>, what: &str, mut is: impl FnMut(&mut Ui) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !is(u) {
+            assert!(Instant::now() < end, "{what}");
+            if let Ok((run, e)) = rx.recv_timeout(Duration::from_millis(20)) {
+                u.own_event(run, e);
+            }
+        }
+    }
+    #[test]
+    fn an_app_that_draws() {
+        let p = apps::tests::Place::new("ui");
+        let mut u = ui(vec![], None, &[]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        u.listen(std::sync::Arc::new(move |run, e| tx.send((run, e)).is_ok()));
+        u.apps = Apps::new(&p.0);
+        let mut sc = Screen { w: 720, h: 1280, stride: 2880, buf: vec![0; 2880 * 1280] };
+        u.draw(&mut sc);
+        p.app("so", r#"{"name": "Sổ", "run": "sh ./run"}"#);
+        std::fs::write(format!("{}/so/run", p.0), "echo $$ > pid; head -c 2880 /dev/zero | tr '\\0' '\\377' 1<>/proc/self/fd/$APP_FD; echo keyboard on; echo frame
+            while read -r l; do echo \"$l\" >> told; case $l in enter) exit 5;; esac; done").unwrap();
+        assert!(u.stale()); // it came while the home screen was open
+        u.draw(&mut sc);
+        let at = |sc: &Screen, y: usize| sc.buf[y * 2880 + 1000];
+        assert_ne!(at(&sc, window::TOP), 255);
+        let app = App::Own(u.apps.list[0].id);
+        open_app(&mut u, app); // without the PIN
+        assert!(u.on_own() && u.lasting() && !u.on_home());
+        until(&mut u, &rx, "keyboard", |u| u.window().unwrap().keyboard && u.wants_words());
+        u.set_words(Some(&Words::load()));
+        until(&mut u, &rx, "picture", |u| { u.draw(&mut sc); at(&sc, window::TOP) == 255 });
+        u.draw(&mut sc);
+        assert_eq!(at(&sc, window::TOP), 255); // it stays without a new frame
+        // The picture is the app's, the rest is not
+        assert!(u.give(Touch::Down(300.0, 200.0)) && u.give(Touch::Up(300.0, 200.0)) && !u.give(Touch::Down(300.0, 1000.0)));
+        for c in "chaof".chars() {
+            press_key(&mut u, Target::Key(c));
+        }
+        assert!(!u.offers.is_empty());
+        for (i, r) in u.offer_cells() {
+            assert_eq!(u.target(r.0 + 5.0, r.1 + 5.0), Target::Offer(i));
+        }
+        press_key(&mut u, Target::Delete);
+        press_key(&mut u, Target::Key('\n'));
+        let told = || std::fs::read_to_string(format!("{}/so/told", p.0)).unwrap();
+        until(&mut u, &rx, "its end", |u| u.stopped());
+        let t = told();
+        assert!(t.contains("down 300 108\nup 300 108\n") && t.contains("type c\ntype h\n") && t.ends_with("erase 1\nenter\n") && t.contains("type ào\n"), "{t}");
+        u.draw(&mut sc);
+        tap(&mut u, 360.0, 1160.0); // again
+        assert!(u.on_own() && !u.stopped());
+        until(&mut u, &rx, "its second start", |u| u.window().unwrap().keyboard);
+        let pid = std::fs::read_to_string(format!("{}/so/pid", p.0)).unwrap().trim().to_string();
+        u.reset(); // the screen went off: nothing of it stays
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::fs::metadata(format!("/proc/{pid}")).is_ok() {
+            assert!(Instant::now() < end, "still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // One that ends well: back to the home screen. One with a mistake says so, and never runs
+        std::fs::write(format!("{}/so/run", p.0), "exit 0").unwrap();
+        open_app(&mut u, app);
+        until(&mut u, &rx, "home", |u| u.on_home());
+        p.app("so", r#"{"nam": "Sổ", "run": "sh ./run", "root": true}"#);
+        open_app(&mut u, app);
+        assert!(u.stopped() && u.window().unwrap().ended.as_ref().unwrap().contains("nam"));
+        u.draw(&mut sc);
+        tap(&mut u, 60.0, 40.0);
+        std::fs::remove_dir_all(format!("{}/so", p.0)).unwrap();
+        let (x, y) = place(&u.apps.list, app);
+        tap(&mut u, x, y); // it is gone, but was still to be seen
+        assert!(!u.on_own() && !u.on_cli());
+    }
+    #[test]
+    fn an_app_on_the_terminal_page() {
+        let p = apps::tests::Place::new("ui-terminal");
+        let pin = format!("{}/pin", p.0);
+        let mut u = ui(vec![], None, &[]);
+        u.pin = Pin::new(&pin);
+        u.pin.set("1234").unwrap();
+        u.apps = Apps::new(&p.0);
+        p.app("top", r#"{"name": "Tiến trình", "run": "htop", "kind": "terminal"}"#);
+        p.app("open", r#"{"run": "htop", "kind": "terminal", "pin": false}"#);
+        assert!(u.stale());
+        let (open, top) = (App::Own(u.apps.list[0].id), App::Own(u.apps.list[1].id));
+        open_app(&mut u, open);
+        assert!(u.on_cli() && u.at() == OWN);
+        tap(&mut u, 60.0, 40.0);
+        open_app(&mut u, top);
+        assert!(matches!(u.page, Page::Pin { .. }));
+        u.draw(&mut Screen { w: 720, h: 1280, stride: 2880, buf: vec![0; 2880 * 1280] });
+        for c in "1234".chars() {
+            press_key(&mut u, Target::Key(c));
+        }
+        press_key(&mut u, Target::PinOk);
+        assert!(u.on_cli() && u.at() == OWN && u.lasting());
+        // Another app in its place under a lifting finger: the one that was touched opens
+        tap(&mut u, 60.0, 40.0);
+        let (x, y) = place(&u.apps.list, top);
+        u.touch(Touch::Down(x, y));
+        std::fs::remove_dir_all(format!("{}/open", p.0)).unwrap();
+        assert!(!u.apps.list.is_empty() && { u.stale(); u.apps.list.len() == 2 }); // nothing moves under a finger
+        u.touch(Touch::Up(x, y));
+        assert!(u.at() == OWN && u.on_cli());
     }
     #[test]
     fn trying_vietnamese() {

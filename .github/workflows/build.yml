@@ -31,6 +31,10 @@ jobs:
       - run: rustup update --no-self-update stable && rustup default stable
       - run: rustup target add x86_64-unknown-linux-musl
       - run: sh test.sh
+      - name: Check that the template for apps builds
+        run: |
+          d=$(mktemp -d) && cp -R sdk "$d/.sdk" && sh "$d/.sdk/tao.sh" thu "Thử"
+          cd "$d/thu" && cargo check
 
   package:
     runs-on: ubuntu-latest

@@ -1,0 +1,11 @@
+[package]
+name = "statusd-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0" # an app that uses this can have any license
+
+[lib]
+name = "app"
+
+[dependencies]
+ab_glyph = "0.2"

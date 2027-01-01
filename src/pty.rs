@@ -28,9 +28,9 @@ pub enum Event {
     Exit(String),
 }
 
-/// Dropping it hangs up: the program gets SIGHUP.
+/// Dropping it hangs up: the program gets SIGHUP, and SIGKILL when it is still there two seconds later.
 pub struct Pty {
-    pid: Arc<AtomicI32>, // 0: not running
+    pid: Arc<AtomicI32>, // 0: it is being started; -1: it ended
     master: Arc<File>,
     to: mpsc::Sender<Vec<u8>>,
 }
@@ -38,10 +38,28 @@ pub struct Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         // The reading thread keeps the master open, so the kernel does not do it
-        let pid = self.pid.swap(0, Ordering::SeqCst);
-        if pid > 0 {
-            unsafe { kill(pid, 1) };
+        let pid = self.pid.clone();
+        let tell = move |signal| {
+            let n = pid.load(Ordering::SeqCst);
+            if n > 0 {
+                unsafe { kill(-n, signal) }; // it leads a group
+            }
+            n
+        };
+        let mut told = tell(1);
+        if told < 0 {
+            return;
         }
+        thread::spawn(move || {
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(100));
+                match tell(if told == 0 { 1 } else { 0 }) {
+                    -1 => return,
+                    n => told = n,
+                }
+            }
+            tell(9);
+        });
     }
 }
 
@@ -93,6 +111,7 @@ impl Pty {
             let mut child = match r {
                 Ok(c) => c,
                 Err(e) => {
+                    p.store(-1, Ordering::SeqCst);
                     t(Event::Exit(e.to_string()));
                     return;
                 }
@@ -110,7 +129,7 @@ impl Pty {
                 }
             });
             let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
-            p.store(0, Ordering::SeqCst);
+            p.store(-1, Ordering::SeqCst);
             // Its last words come first; a program it left behind may keep the terminal open for ever
             for _ in 0..20 {
                 if out.is_finished() {
@@ -187,6 +206,19 @@ mod tests {
             assert!(Instant::now() < end, "still runs");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+    #[test]
+    fn one_that_does_not_want_to_end() {
+        let (p, rx) = sh("trap '' HUP; echo pid $$ end; while :; do sleep 1; done");
+        let s = until(&rx, "end");
+        let pid = s.split_whitespace().nth(1).unwrap().to_string();
+        drop(p);
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::fs::metadata(format!("/proc/{pid}")).is_ok() {
+            assert!(Instant::now() < end, "still runs");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(sh("sleep 60").0); // maybe not started yet: it does not stay either
     }
     #[test]
     fn no_such_program() {
