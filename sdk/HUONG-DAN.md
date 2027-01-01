@@ -93,8 +93,10 @@ App chạy trong thư mục của nó. **Lưu ngay khi có thay đổi**, không
 ## Thử
 
 ```sh
-/usr/local/sbin/statusd --try may-tinh --tap 360,372 --type "chào" --wait 500 --shot /tmp/a.png
+/usr/local/sbin/statusd --try may-tinh --tap 360,372 --tap 360,600 --type "chào" --wait 500 --shot /tmp/a.png
 ```
+
+Với app mẫu: chạm nút đếm, chạm ô ghi chú để mở bàn phím, rồi gõ. `--type` báo lỗi khi app chưa mở bàn phím.
 
 Các bước chạy theo thứ tự: `--tap X,Y`, `--drag X,Y,X,Y`, `--type CHỮ` (`\n` là Enter), `--wait MS`, `--shot FILE.png`. Ảnh là cả trang
 720x1280. **Toạ độ của `--tap` là toạ độ trong ảnh này**; app nhận `y` nhỏ hơn 92, vì phần đầu trang cao 92.

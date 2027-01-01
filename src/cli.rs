@@ -652,7 +652,9 @@ impl Cli {
         }
         self.hear_run += 1;
         let run = self.hear_run;
-        match Hear::start(Command::new(std::env::var("STATUSD_HEAR").unwrap_or(HEAR.into())), move |e| tell(run, e)) {
+        let mut c = Command::new(std::env::var("STATUSD_HEAR").unwrap_or(HEAR.into()));
+        apps::child(&mut c, b"500", false);
+        match Hear::start(c, move |e| tell(run, e)) {
             Ok(h) => (self.hear, self.reading) = (Some(h), false),
             Err(e) => {
                 eprintln!("statusd: {HEAR}: {e}");

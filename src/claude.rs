@@ -105,6 +105,7 @@ impl Claude {
         c.stderr(fs::File::create(ERRORS).map_or(Stdio::null(), Stdio::from));
         // It must not go on alone, able to act as root, when statusd ends (PR_SET_PDEATHSIG, SIGTERM)
         unsafe { c.pre_exec(|| { prctl(1, 15); Ok(()) }) };
+        crate::apps::child(&mut c, b"0", false);
         let (to, rx) = mpsc::channel::<Value>();
         let pid = Arc::new(AtomicI32::new(0));
         let p = pid.clone();
