@@ -17,15 +17,20 @@ fi
 share=/usr/local/share/statusd
 mkdir -p /usr/local/sbin /usr/local/bin "$share" /var/lib/statusd
 # Beside the old file, then over it: a running program cannot be written to
-put() { cp "$1" "$2.new"; chown root:root "$2.new"; chmod 755 "$2.new"; mv "$2.new" "$2"; }
+put() { cp "$1" "$2.new"; chown root:root "$2.new"; chmod "${3:-755}" "$2.new"; mv "$2.new" "$2"; }
 put "$here/statusd" /usr/local/sbin/statusd
 put "$here/deploy/$device/statusd.initd" /etc/init.d/statusd
 
 # Inter for the text, JetBrains Mono and DejaVu for Claude Code's terminal.
 # Without the fonts only the information page is left.
 apk add font-inter font-jetbrains-mono font-dejavu || echo "install: no fonts, statusd shows the information page only" >&2
-cp /usr/share/fonts/dejavu/DejaVuSans.ttf "$share/" 2>/dev/null || true
-cp "$here"/data/* "$share/" 2>/dev/null || echo "install: no data, typing Vietnamese is left out" >&2
+# statusd keeps these files mapped, so they are replaced, never written over
+[ ! -f /usr/share/fonts/dejavu/DejaVuSans.ttf ] || put /usr/share/fonts/dejavu/DejaVuSans.ttf "$share/DejaVuSans.ttf" 644
+if [ -d "$here/data" ]; then
+    for f in "$here"/data/*; do put "$f" "$share/$(basename "$f")" 644; done
+else
+    echo "install: no data, typing Vietnamese is left out" >&2
+fi
 if [ -f "$here/hear" ]; then
     put "$here/hear" /usr/local/bin/hear
     mkdir -p "$share/asr"

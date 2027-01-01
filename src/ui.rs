@@ -5,11 +5,12 @@ use crate::chat::{Chat, Tap};
 use crate::cli::{self, Cli};
 use crate::home::{self, App, Bar};
 use crate::ime::{Ime, Words};
+use crate::map::Map;
 use crate::pin::{self, Pin};
 use crate::touch::Touch;
 use crate::wifi::{good_secret, Fail, Job, Net, Sec, View};
 use crate::{Rgb, Screen, BG, BLUE, GREEN, GREY, RED, TRACK, WHITE};
-use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -102,7 +103,7 @@ pub fn inside(r: Rect, x: f32, y: f32) -> bool {
 }
 
 pub struct Ui {
-    font: Option<FontVec>,
+    font: Option<Typeface>,
     page: Page,
     bar: Bar, // the row on top of the home screen, as it was drawn
     pub view: View,
@@ -115,6 +116,7 @@ pub struct Ui {
     from: Option<(f32, f32, f32)>, // where the finger went down, and the scroll position then
     repeat: Option<Instant>, // when Delete, held down, deletes again
     ime: Option<Ime>, // None until the word lists are loaded
+    asked: bool, // they are being loaded
     offers: Vec<String>,
     pub cli: [Cli; 2], // CLAUDE and SHELL
     pub chat: Chat,
@@ -124,12 +126,19 @@ pub struct Ui {
 }
 
 /// The first page: without the font nothing but the information page can be read.
-fn front(font: &Option<FontVec>) -> Page {
+fn front(font: &Option<Typeface>) -> Page {
     if font.is_some() { Page::Home } else { Page::Info }
 }
 
-pub fn font() -> Option<FontVec> {
-    std::fs::read(FONT).ok().and_then(|b| FontVec::try_from_vec(b).ok())
+/// A font that stays in its file (map.rs).
+pub type Typeface = FontRef<'static>;
+
+pub fn typeface(path: &str) -> Option<Typeface> {
+    Map::open(path).ok().and_then(|m| FontRef::try_from_slice(m.leak()).ok())
+}
+
+pub fn font() -> Option<Typeface> {
+    typeface(FONT)
 }
 
 fn name(ssid: &[u8]) -> String {
@@ -144,13 +153,21 @@ impl Ui {
         }
         let page = front(&font);
         Ui { font, page, bar: Bar::default(), view: View::default(), note: None, layer: Layer::Letters, shift: Shift::Off,
-            show: false, scroll: 0.0, held: Target::Nothing, from: None, repeat: None, ime: None, offers: Vec::new(),
+            show: false, scroll: 0.0, held: Target::Nothing, from: None, repeat: None, ime: None, asked: false, offers: Vec::new(),
             cli: Cli::all(), chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
     }
 
-    pub fn set_words(&mut self, w: &Words) {
-        self.ime = Some(Ime::new(w));
-        self.chat.ime = Some(Ime::new(w));
+    /// A page with a keyboard is open and there are no word lists yet: load them. They take some 10 MB, so not before.
+    pub fn wants_words(&mut self) -> bool {
+        let want = matches!(self.page, Page::Try | Page::Chat | Page::Cli(_)) && self.ime.is_none() && !self.asked;
+        self.asked |= want;
+        want
+    }
+
+    pub fn set_words(&mut self, w: Option<&Words>) {
+        self.asked = false;
+        self.ime = w.map(Ime::new);
+        self.chat.ime = w.map(Ime::new);
         self.cli.iter_mut().for_each(|c| c.set_words(w));
     }
 
@@ -224,6 +241,9 @@ impl Ui {
     /// Back to the home screen; forgets a typed password and asks for the PIN again.
     pub fn reset(&mut self) {
         self.unlocked = false;
+        if self.ime.is_some() && !self.old {
+            self.set_words(None); // the memory they take; the chat page would lose what was typed there
+        }
         self.open(front(&self.font));
         self.note = None;
         self.held = Target::Nothing;
@@ -685,7 +705,7 @@ impl Ui {
         }
     }
 
-    fn draw_keys(&self, sc: &mut Screen, f: &FontVec) {
+    fn draw_keys(&self, sc: &mut Screen, f: &Typeface) {
         for (t, label, r) in self.keys() {
             let lit = t == Target::Shift && self.shift != Shift::Off;
             let r = (r.0 + 4.0, r.1 + 5.0, r.2 - 8.0, r.3 - 10.0);
@@ -698,7 +718,7 @@ impl Ui {
         }
     }
 
-    fn draw_try(&self, sc: &mut Screen, f: &FontVec) {
+    fn draw_try(&self, sc: &mut Screen, f: &Typeface) {
         round(sc, (530.0, 36.0, 166.0, 72.0), 20.0, if self.held == Target::Clear { PRESSED } else { PANEL });
         centered(sc, f, 613.0, 83.0, 32.0, "Xóa hết", WHITE);
         round(sc, TEXT, 20.0, PANEL);
@@ -724,14 +744,14 @@ impl Ui {
         self.draw_keys(sc, f);
     }
 
-    fn draw_offers(&self, sc: &mut Screen, f: &FontVec) {
+    fn draw_offers(&self, sc: &mut Screen, f: &Typeface) {
         for (i, r) in self.offer_cells() {
             round(sc, (r.0 + 4.0, r.1 + 5.0, r.2 - 8.0, r.3 - 10.0), 14.0, if self.held == Target::Offer(i) { PRESSED } else { TRACK });
             centered(sc, f, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0 + 12.0, 36.0, &self.offers[i], WHITE);
         }
     }
 
-    fn draw_list(&self, sc: &mut Screen, f: &FontVec) {
+    fn draw_list(&self, sc: &mut Screen, f: &Typeface) {
         for (i, n) in self.view.nets.iter().enumerate() {
             let y = LIST_Y + i as f32 * ROW - self.scroll;
             if y + ROW < LIST_Y || y > H {
@@ -763,7 +783,7 @@ impl Ui {
 }
 
 /// Lines no wider than max, broken at spaces; a longer word is broken anywhere.
-pub fn wrap(f: &FontVec, px: f32, s: &str, max: f32) -> Vec<String> {
+pub fn wrap(f: &Typeface, px: f32, s: &str, max: f32) -> Vec<String> {
     let mut out = Vec::new();
     for p in s.split('\n') {
         let (mut l, mut w) = (String::new(), 0.0);
@@ -830,15 +850,15 @@ fn keys(layer: Layer, shift: Shift, vi: Option<bool>, (top, high): (f32, f32)) -
     out
 }
 
-pub fn scale(f: &FontVec, px: f32) -> PxScale {
+pub fn scale(f: &Typeface, px: f32) -> PxScale {
     PxScale::from(px * f.height_unscaled() / f.units_per_em().unwrap_or(2048.0)) // px is the em size
 }
 
-pub fn width(f: &FontVec, px: f32, s: &str) -> f32 {
+pub fn width(f: &Typeface, px: f32, s: &str) -> f32 {
     s.chars().map(|c| glyph(f, px, c, |g| g.advance)).sum()
 }
 
-pub fn fit(f: &FontVec, px: f32, s: &str, max: f32) -> String {
+pub fn fit(f: &Typeface, px: f32, s: &str, max: f32) -> String {
     if width(f, px, s) <= max {
         return s.into();
     }
@@ -869,14 +889,14 @@ struct Glyph {
     x: i32,
     y: i32,
     w: usize,
-    cover: Vec<f32>,
+    cover: Vec<u8>,
     advance: f32,
 }
 
 thread_local!(static GLYPHS: RefCell<HashMap<(char, u32), Glyph>> = RefCell::default());
 
 /// The character at this size; drawn once and kept, as drawing outlines is slow. There is one font.
-fn glyph<R>(f: &FontVec, px: f32, ch: char, go: impl FnOnce(&Glyph) -> R) -> R {
+fn glyph<R>(f: &Typeface, px: f32, ch: char, go: impl FnOnce(&Glyph) -> R) -> R {
     GLYPHS.with_borrow_mut(|m| go(m.entry((ch, px.to_bits())).or_insert_with(|| {
         let sf = f.as_scaled(scale(f, px));
         let id = match sf.glyph_id(ch) { i if i.0 == 0 => sf.glyph_id('□'), i => i }; // not in the font
@@ -884,25 +904,25 @@ fn glyph<R>(f: &FontVec, px: f32, ch: char, go: impl FnOnce(&Glyph) -> R) -> R {
         if let Some(o) = f.outline_glyph(id.with_scale_and_position(sf.scale(), point(0.0, 0.0))) {
             let b = o.px_bounds();
             (g.x, g.y, g.w) = (b.min.x as i32, b.min.y as i32, b.width() as usize);
-            o.draw(|_, _, v| g.cover.push(v)); // row by row
+            o.draw(|_, _, v| g.cover.push((v * 255.0) as u8)); // row by row
         }
         g
     })))
 }
 
 /// y is the baseline.
-pub fn text(sc: &mut Screen, f: &FontVec, mut x: f32, y: f32, px: f32, s: &str, c: Rgb) {
+pub fn text(sc: &mut Screen, f: &Typeface, mut x: f32, y: f32, px: f32, s: &str, c: Rgb) {
     for ch in s.chars() {
         glyph(f, px, ch, |g| {
             for (i, v) in g.cover.iter().enumerate() {
-                blend(sc, x.round() as i32 + g.x + (i % g.w) as i32, y.round() as i32 + g.y + (i / g.w) as i32, c, *v);
+                blend(sc, x.round() as i32 + g.x + (i % g.w) as i32, y.round() as i32 + g.y + (i / g.w) as i32, c, *v as f32 / 255.0);
             }
             x += g.advance;
         });
     }
 }
 
-pub fn centered(sc: &mut Screen, f: &FontVec, cx: f32, y: f32, px: f32, s: &str, c: Rgb) {
+pub fn centered(sc: &mut Screen, f: &Typeface, cx: f32, y: f32, px: f32, s: &str, c: Rgb) {
     text(sc, f, cx - width(f, px, s) / 2.0, y, px, s, c);
 }
 
@@ -1108,7 +1128,7 @@ mod tests {
     fn a_request_replaces_the_keyboard() {
         use crate::claude::{Ask, Event};
         let mut u = ui(vec![], None, &[]);
-        u.set_words(&Words::load());
+        u.set_words(Some(&Words::load()));
         u.open(Page::Chat);
         tap(&mut u, 200.0, 1220.0);
         "chaof".chars().for_each(|c| press_key(&mut u, Target::Key(c)));
@@ -1163,7 +1183,7 @@ mod tests {
     #[test]
     fn the_terminal_page() {
         let mut u = ui(vec![], None, &[]);
-        u.set_words(&Words::load());
+        u.set_words(Some(&Words::load()));
         u.open(Page::Cli(CLAUDE));
         // Every place on the page does one thing, with and without the keyboard
         for typing in [true, false] {
@@ -1191,6 +1211,9 @@ mod tests {
         assert!(!u.cli[SHELL].ime.as_ref().unwrap().vi && u.offers.is_empty());
         press_key(&mut u, Target::Vi);
         assert!(u.cli[SHELL].ime.as_ref().unwrap().vi && !u.cli[CLAUDE].ime.as_ref().unwrap().vi);
+        u.set_words(None);
+        u.set_words(Some(&Words::load())); // the choice outlives the word lists
+        assert!(u.cli[SHELL].ime.as_ref().unwrap().vi && !u.cli[CLAUDE].ime.as_ref().unwrap().vi);
         u.open(Page::Cli(CLAUDE));
         // A drag on the terminal is no tap; an arrow held down repeats, and lifting it does not count
         u.touch(Touch::Down(300.0, 300.0));
@@ -1207,7 +1230,7 @@ mod tests {
     #[test]
     fn trying_vietnamese() {
         let mut u = ui(vec![], None, &[]);
-        u.set_words(&Words::load());
+        u.set_words(Some(&Words::load()));
         open_app(&mut u, App::Settings);
         tap(&mut u, 300.0, 340.0);
         assert_eq!(u.page, Page::Try);
@@ -1229,8 +1252,12 @@ mod tests {
         assert!(u.tick() && !u.tick());
         u.touch(Touch::Up(r.0 + 9.0, r.1 + 9.0));
         assert!(!u.repeating() && u.ime.as_ref().unwrap().text().ends_with(" a"));
-        u.reset();
-        assert_eq!(u.ime.as_ref().unwrap().text(), "");
+        u.reset(); // the memory of the word lists goes, and they come back with the next keyboard
+        assert!(u.ime.is_none() && !u.wants_words());
+        u.open(Page::Try);
+        assert!(u.wants_words() && !u.wants_words());
+        u.set_words(Some(&Words::load()));
+        assert!(u.ime.as_ref().unwrap().text().is_empty() && !u.wants_words());
     }
     #[test]
     fn filled_boxes_look_the_same() {

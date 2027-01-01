@@ -2,9 +2,8 @@
 //! An app is an entry of APPS with a name and an icon here, and a page of its own that ui.rs opens (Target::App).
 //! Its first line is the first of the panel, also where the other pages have a margin above (Screen::show).
 //! Looking whether something changed starts no program, and nothing is drawn while nothing did.
-use crate::ui::{centered, gear, inside, line, round, shape, text, width, Rect, H, W};
+use crate::ui::{centered, gear, inside, line, round, shape, text, width, Rect, Typeface, H, W};
 use crate::{clock, num, rd, Rgb, Screen, BAT, BG, GREEN, GREY, RED, WHITE};
-use ab_glyph::FontVec;
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -94,7 +93,7 @@ impl Bar {
         Bar { time: clock(), wifi, battery: battery(BAT) }
     }
 
-    fn draw(&self, sc: &mut Screen, f: &FontVec) {
+    fn draw(&self, sc: &mut Screen, f: &Typeface) {
         text(sc, f, 40.0, 38.0, 38.0, &self.time, WHITE);
         let mut x = W - 40.0; // from the right
         if let Some((n, charging)) = self.battery {
@@ -132,7 +131,7 @@ fn battery(dir: &str) -> Option<(i64, bool)> {
 }
 
 /// news: the colour of the dot on Claude's icon.
-pub fn draw(sc: &mut Screen, f: &FontVec, bar: &Bar, held: Option<App>, news: Option<Rgb>) {
+pub fn draw(sc: &mut Screen, f: &Typeface, bar: &Bar, held: Option<App>, news: Option<Rgb>) {
     bar.draw(sc, f);
     for (i, a) in APPS.into_iter().enumerate() {
         let r = icon(i);

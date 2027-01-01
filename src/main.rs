@@ -30,6 +30,7 @@ mod cli;
 mod hear;
 mod home;
 mod ime;
+mod map;
 mod pin;
 mod pty;
 mod touch;
@@ -104,7 +105,7 @@ struct Screen {
     w: usize,
     h: usize,
     stride: usize,
-    buf: Vec<u8>,
+    buf: Vec<u8>, // empty while the screen is off; clear() makes it again
 }
 
 /// The panel itself, and where the drawing sits on it: in the middle (the home screen: at the top), the rest in the
@@ -115,19 +116,28 @@ struct Panel {
     stride: usize,
     x: usize,
     y: usize,
-    out: std::sync::Mutex<Vec<u8>>,
 }
 
 impl Panel {
-    /// Draws the page into out, from line y on, with nothing above and below it.
-    fn place(&self, out: &mut [u8], sc: &Screen, y: usize) {
-        let (above, rest) = out.split_at_mut(y * self.stride);
-        let (page, below) = rest.split_at_mut(sc.h * self.stride);
-        above.chunks_exact_mut(4).chain(below.chunks_exact_mut(4)).for_each(|p| p.copy_from_slice(&px(BG)));
+    /// The whole panel with the page from line y on, and nothing above and below it. It goes to put in strips, each
+    /// with its offset: another full picture would take 4 MB.
+    fn place(&self, sc: &Screen, y: usize, mut put: impl FnMut(u64, &[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        const LINES: usize = 64;
+        let empty = px(BG).repeat(self.stride / 4);
+        let mut strip = Vec::with_capacity(LINES * self.stride);
         let (at, n) = (self.x * 4, sc.w * 4);
-        for (to, from) in page.chunks_exact_mut(self.stride).zip(sc.buf.chunks_exact(sc.stride)) {
-            to[at..at + n].copy_from_slice(&from[..n]);
+        for first in (0..self.h).step_by(LINES) {
+            strip.clear();
+            for row in first..(first + LINES).min(self.h) {
+                strip.extend_from_slice(&empty);
+                if let Some(from) = row.checked_sub(y).filter(|r| *r < sc.h).map(|r| r * sc.stride) {
+                    let to = strip.len() - empty.len() + at;
+                    strip[to..to + n].copy_from_slice(&sc.buf[from..from + n]);
+                }
+            }
+            put((first * self.stride) as u64, &strip)?;
         }
+        Ok(())
     }
 }
 
@@ -141,9 +151,8 @@ impl Screen {
         let ph = it.next().filter(|&v| v > 0).unwrap_or(1334);
         let stride = rd(&format!("{S}stride")).parse().unwrap_or(pw * 4);
         let (w, h) = (pw.min(ui::W as usize), ph.min(ui::H as usize));
-        let out = px(BG).repeat(stride / 4 * ph);
-        let _ = PANEL.set(Panel { w: pw, h: ph, stride, x: (pw - w) / 2, y: (ph - h) / 2, out: out.into() });
-        Screen { w, h, stride: w * 4, buf: vec![0; w * 4 * h] }
+        let _ = PANEL.set(Panel { w: pw, h: ph, stride, x: (pw - w) / 2, y: (ph - h) / 2 });
+        Screen { w, h, stride: w * 4, buf: Vec::new() }
     }
 
     fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
@@ -158,6 +167,7 @@ impl Screen {
     }
 
     fn clear(&mut self) {
+        self.buf.resize(self.stride * self.h, 0);
         let (w, h) = (self.stride / 4, self.h);
         self.rect(0, 0, w, h, BG);
     }
@@ -187,9 +197,8 @@ impl Screen {
     /// top: at the upper edge of the panel, not in the middle.
     fn show(&self, top: bool) -> std::io::Result<()> {
         let Some(p) = PANEL.get() else { return Ok(()) };
-        let mut out = p.out.lock().unwrap();
-        p.place(&mut out, self, if top { 0 } else { p.y });
-        fs::OpenOptions::new().write(true).open(FB)?.write_all_at(&out, 0)
+        let fb = fs::OpenOptions::new().write(true).open(FB)?;
+        p.place(self, if top { 0 } else { p.y }, |at, b| fb.write_all_at(b, at))
     }
 }
 
@@ -515,8 +524,7 @@ fn main() {
     // Fingers come in panel pixels; the pages start at the margin.
     let (panel, margin) = PANEL.get().map_or(((sc.w, sc.h), (0.0, 0.0)), |p| ((p.w, p.h), (p.x as f32, p.y as f32)));
     touch::spawn(panel, move |e| t.send(Msg::Touch(e)).is_ok());
-    let t = tx.clone();
-    std::thread::spawn(move || t.send(Msg::Words(ime::Words::load())));
+    let words = tx.clone();
     let t = tx.clone();
     ui.chat.listen(chat::tell(move |run, e| t.send(Msg::Claude(run, e)).is_ok()));
     for (i, c) in ui.cli.iter_mut().enumerate() {
@@ -584,7 +592,7 @@ fn main() {
                     streamed |= ui.on_cli();
                 }
                 Msg::Words(w) => {
-                    ui.set_words(&w);
+                    ui.set_words(Some(&w));
                     dirty = true;
                 }
                 Msg::Wifi(wifi::Event::View(v)) => {
@@ -604,8 +612,13 @@ fn main() {
             dirty = true;
         } else if !on && was_on {
             ui.reset(); // also drops a half typed password
+            sc.buf = Vec::new();
         }
         was_on = on;
+        if ui.wants_words() {
+            let t = words.clone();
+            std::thread::spawn(move || t.send(Msg::Words(ime::Words::load())));
+        }
         let due = drawn.elapsed() >= every;
         let gap = if ui.on_cli() && used.elapsed() < Duration::from_secs(1) { ECHO } else { REDRAW };
         if streamed && (!on || shown.elapsed() >= gap) {
@@ -653,15 +666,17 @@ mod tests {
     use super::*;
     #[test]
     fn a_page_moves_on_a_larger_panel() {
-        let p = Panel { w: 4, h: 6, stride: 20, x: 1, y: 2, out: Vec::new().into() }; // a stride wider than the panel
+        let p = Panel { w: 4, h: 6, stride: 20, x: 1, y: 2 }; // a stride wider than the panel
         let sc = Screen { w: 2, h: 2, stride: 8, buf: px(WHITE).repeat(4) };
-        let mut out = px(BG).repeat(5 * 6);
+        let mut out = vec![7; 20 * 6];
+        let place = |out: &mut [u8], y| p.place(&sc, y, |at, b| Ok(out[at as usize..][..b.len()].copy_from_slice(b))).unwrap();
         let white = |out: &[u8]| out.chunks(4).enumerate().filter(|c| c.1 == px(WHITE)).map(|c| (c.0 % 5, c.0 / 5)).collect::<Vec<_>>();
-        p.place(&mut out, &sc, p.y);
+        place(&mut out, p.y);
         assert_eq!(white(&out), [(1, 2), (2, 2), (1, 3), (2, 3)]);
-        p.place(&mut out, &sc, 0); // nothing of the page before is left
+        place(&mut out, 0); // nothing of the page before is left
         assert_eq!(white(&out), [(1, 0), (2, 0), (1, 1), (2, 1)]);
-        p.place(&mut out, &sc, p.y);
+        assert_eq!(out.chunks(4).filter(|c| *c == px(BG)).count(), 5 * 6 - 4); // every other pixel was written
+        place(&mut out, p.y);
         assert_eq!(white(&out), [(1, 2), (2, 2), (1, 3), (2, 3)]);
     }
 }

@@ -5,9 +5,9 @@ use crate::claude::{DIR, HOME, PATH};
 use crate::hear::{self, Hear};
 use crate::ime::{Ime, Words};
 use crate::pty::{Event, Pty};
-use crate::ui::{centered, inside, microphone, round, scale, text, Rect, H, PANEL, PRESSED, W};
+use crate::ui::{centered, inside, microphone, round, scale, text, typeface, Rect, H, PANEL, PRESSED, Typeface, W};
 use crate::{Rgb, Screen, BG, BLUE, GREEN, GREY, RED, WHITE, YELLOW};
-use ab_glyph::{point, Font, FontVec, ScaleFont};
+use ab_glyph::{point, Font, ScaleFont};
 use alacritty_terminal::event::{Event as Said, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::cell::Flags;
@@ -206,7 +206,7 @@ impl Model {
 
 /// The fonts at one size, with every character drawn so far.
 struct Face {
-    fonts: [FontVec; 3], // regular, bold, and one with more signs
+    fonts: [Typeface; 3], // regular, bold, and one with more signs
     cells: HashMap<(char, bool, bool), Vec<u8>>,
     w: usize,
     h: usize,
@@ -233,7 +233,7 @@ fn boxes(c: char) -> Option<Vec<(u8, u8, u8, u8)>> {
 impl Face {
     fn load(w: usize) -> Option<Face> {
         let font = |p: &str| {
-            let f = fs::read(p).ok().and_then(|b| FontVec::try_from_vec(b).ok());
+            let f = typeface(p);
             if f.is_none() {
                 eprintln!("statusd: no {p}");
             }
@@ -359,7 +359,8 @@ pub struct Cli {
     face: Option<Face>,
     file: String, // keeps the zoom
     zoom: usize,
-    pub ime: Option<Ime>,
+    pub ime: Option<Ime>, // None until the word lists are loaded
+    telex: bool, // whether ime types Vietnamese, while there is none
     sent: String, // what of the text in ime went to the program
     pub ctrl: bool, // the next key goes with Ctrl
     pub typing: bool, // the keyboard is open
@@ -383,10 +384,11 @@ pub struct Cli {
 impl Cli {
     pub fn new(program: Program, file: &str) -> Cli {
         let zoom = fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()).filter(|z| *z < CELLS.len()).unwrap_or(2);
-        let mut c = Cli { program, tell: None, run: 0, pty: None, model: Model::new(Size(48, 20)), face: None, file: file.into(), zoom, ime: None,
+        let mut c = Cli { program, tell: None, run: 0, pty: None, model: Model::new(Size(1, 1)), face: None, file: file.into(), zoom, ime: None, telex: program == Program::Claude,
             sent: String::new(), ctrl: false, typing: true, visible: false, dragged: 0, silent: true, ended: None, working: false, asks: false, ask_file: ASKS.into(), unread: false,
             tell_heard: None, hear_run: 0, hear: None, level: None, reading: false, heard: String::new(), note: None };
-        c.fit();
+        let (w, h) = c.size();
+        c.model = Model::new(Size(w, h)); // at once in its size: a grid that grows by one line takes memory for 1000
         c
     }
 
@@ -395,11 +397,16 @@ impl Cli {
         [Cli::new(Program::Claude, ZOOM), Cli::new(Program::Shell, &format!("{ZOOM}.shell"))]
     }
 
-    /// The word lists are loaded. Commands are no Vietnamese, so the shell starts without Telex.
-    pub fn set_words(&mut self, w: &Words) {
-        let mut i = Ime::new(w);
-        i.set_vi(self.program == Program::Claude);
-        self.ime = Some(i);
+    /// The word lists are loaded, or go again (None). Commands are no Vietnamese, so the shell starts without Telex.
+    pub fn set_words(&mut self, w: Option<&Words>) {
+        if let Some(i) = self.ime.take() {
+            self.telex = i.vi;
+        }
+        self.sent.clear();
+        self.ime = w.map(Ime::new);
+        if let Some(i) = &mut self.ime {
+            i.set_vi(self.telex);
+        }
     }
 
     pub fn listen(&mut self, tell: Tell, heard: TellHeard) {
@@ -778,7 +785,7 @@ impl Cli {
     }
 
     /// Everything but the back button, the suggestions and the keyboard.
-    pub fn draw(&mut self, sc: &mut Screen, f: &FontVec, held: Option<Key>) {
+    pub fn draw(&mut self, sc: &mut Screen, f: &Typeface, held: Option<Key>) {
         text(sc, f, 100.0, 46.0, 34.0, self.program.name(), WHITE);
         let (t, c) = match self.status() {
             _ if self.level.is_some() => ("Đang nghe, chạm lại để dừng", RED),

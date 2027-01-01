@@ -2,9 +2,8 @@
 //! and the list of sessions. claude.rs runs Claude Code; the keyboard and the PIN are in ui.rs.
 use crate::claude::{self, Ask, Claude, Event, Item, Session, State, Tell};
 use crate::ime::Ime;
-use crate::ui::{centered, fit, inside, round, text, width, wrap, Rect, H, OFFERS_Y, PANEL, PRESSED, W};
+use crate::ui::{centered, fit, inside, round, text, width, wrap, Rect, H, OFFERS_Y, PANEL, PRESSED, Typeface, W};
 use crate::{Rgb, Screen, BG, BLUE, GREEN, GREY, RED, TRACK, WHITE, YELLOW};
-use ab_glyph::FontVec;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -99,7 +98,7 @@ fn plain(s: &str) -> String {
     s.replace("**", "").replace('`', "").replace('\t', "  ")
 }
 
-fn lines(f: &FontVec, item: &Item) -> Vec<Line> {
+fn lines(f: &Typeface, item: &Item) -> Vec<Line> {
     let w = W - 60.0;
     let mut out = Vec::new();
     match item {
@@ -340,17 +339,17 @@ impl Chat {
     }
 
     /// Where the conversation ends: the top of the field or the card.
-    fn bottom(&self, f: &FontVec) -> f32 {
+    fn bottom(&self, f: &Typeface) -> f32 {
         if self.has_card() { self.card_box().0 } else { self.field(f).1 - 12.0 }
     }
 
-    fn field_lines(&self, f: &FontVec) -> Vec<String> {
+    fn field_lines(&self, f: &Typeface) -> Vec<String> {
         let mut l = wrap(f, 34.0, &self.ime.as_ref().map(|i| i.text()).unwrap_or_default(), 500.0);
         let n = if self.typing { 4 } else { 1 };
         l.split_off(l.len().saturating_sub(n))
     }
 
-    fn field(&self, f: &FontVec) -> Rect {
+    fn field(&self, f: &Typeface) -> Rect {
         let h = self.field_lines(f).len() as f32 * 46.0 + 40.0;
         let end = if self.typing { OFFERS_Y } else { H - 16.0 };
         (16.0, end - h, 556.0, h)
@@ -389,7 +388,7 @@ impl Chat {
         (self.card.len() as f32 * CARD_LINE + 12.0 - self.card_box().2).max(0.0)
     }
 
-    fn taps(&self, f: &FontVec) -> Vec<(Tap, Rect)> {
+    fn taps(&self, f: &Typeface) -> Vec<(Tap, Rect)> {
         let mut t = vec![(Tap::Sessions, SIDE)];
         if self.has_card() {
             let y = H - 20.0 - self.buttons().len() as f32 * BUTTON;
@@ -408,7 +407,7 @@ impl Chat {
         if self.busy && empty && !self.other { Tap::Stop } else { Tap::Send }
     }
 
-    pub fn target(&self, f: &FontVec, x: f32, y: f32) -> Option<Tap> {
+    pub fn target(&self, f: &Typeface, x: f32, y: f32) -> Option<Tap> {
         let t = hit(self.taps(f), x, y)?;
         let early = self.since.elapsed() < GUARD && !matches!(t, Tap::Sessions | Tap::Field | Tap::Send | Tap::Stop | Tap::Body);
         (!early).then_some(t)
@@ -549,7 +548,7 @@ impl Chat {
     }
 
     /// Break new text into lines; call before draw.
-    pub fn layout(&mut self, f: &FontVec) {
+    pub fn layout(&mut self, f: &Typeface) {
         for e in &mut self.items {
             if e.lines.is_empty() {
                 e.lines = lines(f, &e.item);
@@ -593,7 +592,7 @@ impl Chat {
     }
 
     /// Everything but the back button, the suggestions and the keyboard.
-    pub fn draw(&self, sc: &mut Screen, f: &FontVec, held: Option<Tap>) {
+    pub fn draw(&self, sc: &mut Screen, f: &Typeface, held: Option<Tap>) {
         let end = self.bottom(f);
         let mut y = end - 10.0 + self.scroll - self.height;
         if self.height + 20.0 < end - TOP {
@@ -620,7 +619,7 @@ impl Chat {
         if self.has_card() { self.draw_card(sc, f, held) } else { self.draw_field(sc, f, held) }
     }
 
-    fn draw_field(&self, sc: &mut Screen, f: &FontVec, held: Option<Tap>) {
+    fn draw_field(&self, sc: &mut Screen, f: &Typeface, held: Option<Tap>) {
         let r = self.field(f);
         round(sc, r, 22.0, if held == Some(Tap::Field) { PRESSED } else { PANEL });
         let empty = self.ime.as_ref().is_none_or(|i| i.text().is_empty());
@@ -646,7 +645,7 @@ impl Chat {
         centered(sc, f, b.0 + b.2 / 2.0, b.1 + 55.0, 34.0, label, if empty && t == Tap::Send { GREY } else { WHITE });
     }
 
-    fn draw_card(&self, sc: &mut Screen, f: &FontVec, held: Option<Tap>) {
+    fn draw_card(&self, sc: &mut Screen, f: &Typeface, held: Option<Tap>) {
         let Some(a) = self.asks.first() else { return };
         let (top, y0, h) = self.card_box();
         let back = (34, 34, 46);
@@ -673,7 +672,7 @@ impl Chat {
         }
     }
 
-    pub fn draw_list(&self, sc: &mut Screen, f: &FontVec, held: Option<Tap>) {
+    pub fn draw_list(&self, sc: &mut Screen, f: &Typeface, held: Option<Tap>) {
         let row = |sc: &mut Screen, i: usize, t: Tap| {
             let y = LIST + i as f32 * ROW - self.list_scroll;
             let seen = y + ROW > LIST && y < H;
@@ -700,7 +699,7 @@ impl Chat {
     }
 }
 
-fn draw_line(sc: &mut Screen, f: &FontVec, l: &Line, y: f32, h: f32) {
+fn draw_line(sc: &mut Screen, f: &Typeface, l: &Line, y: f32, h: f32) {
     let fill = |sc: &mut Screen, c| {
         let top = y.max(0.0);
         sc.rect(18, top as usize, W as usize - 36, (y + h - top).max(0.0).ceil() as usize, c);
@@ -739,7 +738,7 @@ mod tests {
     fn asked(id: &str, questions: Vec<Question>) -> Event {
         Event::Ask(Box::new(Ask { id: id.into(), title: "t".into(), detail: "d\n".repeat(99), input: json!({}), session: None, questions }))
     }
-    fn font() -> FontVec {
+    fn font() -> Typeface {
         crate::ui::font().unwrap()
     }
     #[test]

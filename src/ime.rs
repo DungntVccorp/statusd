@@ -1,6 +1,8 @@
 //! A text field typed in Vietnamese: Telex by the typing core of Ngó Sen (https://github.com/ngosen/ngosen).
+use crate::map::Map;
 use ngosen_bamboo::typing::{Guessing, Key, Lists, Settings, Store, Typing};
 use std::fs;
+use std::sync::Arc;
 
 const DATA: &str = "/usr/local/share/statusd"; // from Ngó Sen's data directory
 const LEARNED: &str = "/var/lib/statusd/words";
@@ -14,9 +16,11 @@ pub struct Words {
 impl Words {
     pub fn load() -> Words {
         let text = |n: &str| fs::read_to_string(format!("{DATA}/{n}")).unwrap_or_default();
-        let bytes = |n: &str| fs::read(format!("{DATA}/{n}")).unwrap_or_default();
+        // The table is 12 MB, and a word needs little of it: it stays in its file
+        let table = Map::open(&format!("{DATA}/diacritics.timsen")).map_err(|e| e.to_string());
+        let names = fs::read(format!("{DATA}/diacritics.names")).unwrap_or_default();
         // Learning stays off: what is typed here can hold passwords and other secrets.
-        let store = Store::open(bytes("diacritics.timsen"), &bytes("diacritics.names"), LEARNED)
+        let store = table.and_then(|t| Store::open_shared(Arc::new(t), &names, LEARNED))
             .map_err(|e| eprintln!("statusd: no word suggestions: {e}")).ok();
         Words { lists: Lists::new(&text("english-common.txt"), &text("keep-words.txt")), store }
     }
