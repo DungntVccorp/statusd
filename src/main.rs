@@ -1,16 +1,19 @@
-//! statusd: draws a status page (time, IP, Wi-Fi, CPU, RAM, disk, battery) on the screen of a phone that runs Linux.
+//! statusd: the home screen of a phone that runs Linux as a small server: a grid of apps, for now Settings and Claude Code.
 //!
 //! One program for every phone: what a phone has (panel size, battery, charger, Wi-Fi) is looked up while it runs,
 //! and what differs in the system around it is in deploy/. The pages are laid out for 720x1280, the VNPT Lotus S3's
 //! panel; a larger one, like the iPhone 6's (750x1334), shows them in its middle. Text goes straight into /dev/fb0
-//! (XRGB8888), without a text console; the status page uses a built-in 5x7 font.
-//! It redraws every EVERY seconds, and only while the backlight is on (display on/off, Power key),
-//! and turns the screen off OFF_AFTER (60) seconds after it came on or was last touched: statusd --off-after N, 0 never.
-//! Runs as the statusd service: rc-service statusd stop|start. Upper case only.
+//! (XRGB8888), without a text console.
+//! home.rs has the home screen. It is looked at every EVERY seconds, drawn when something changed, and only while the
+//! backlight is on (display on/off, Power key). statusd turns the screen off OFF_AFTER (60) seconds after it came on or
+//! was last touched: statusd --off-after N, 0 never.
+//! Runs as the statusd service: rc-service statusd stop|start.
 //! Build on another computer: cargo build --release (static aarch64 musl binary).
 //!
-//! The gear (top right) opens the settings: ui.rs has the pages, wifi.rs talks to wpa_supplicant.
-//! The button at the bottom opens Claude Code behind a PIN: cli.rs has the page, pty.rs runs it, pin.rs the PIN.
+//! Settings: ui.rs has the pages, wifi.rs talks to wpa_supplicant. One of them is the information page (time, IP, Wi-Fi,
+//! CPU, RAM, disk, battery), drawn here every EVERY seconds in a built-in 5x7 font, upper case only. Without the Inter
+//! font it is the only page; statusd --once draws it once.
+//! Claude opens Claude Code behind a PIN: cli.rs has the page, pty.rs runs it, pin.rs the PIN.
 //! Claude Code runs as the user who installed it, through /opt/work/start_claude.command (STATUSD_CLAUDE names another program).
 //! hear.rs lets the user talk to it: a program of its own, hear/, turns speech into text. It needs a microphone
 //! that Linux knows (a sound card that records): without one the key only says so.
@@ -23,6 +26,7 @@ mod chat;
 mod claude;
 mod cli;
 mod hear;
+mod home;
 mod ime;
 mod pin;
 mod pty;
@@ -189,6 +193,13 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32;
     fn gethostname(name: *mut u8, len: usize) -> i32;
+    fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+}
+#[repr(C)]
+struct Tm {
+    sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
+    gmtoff: i64,
+    zone: *const u8,
 }
 
 fn ip_of(ifname: &str) -> String {
@@ -263,6 +274,14 @@ fn localtime() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
+/// Hours and minutes, without date(1). Another time zone in /etc/localtime counts after a restart.
+fn clock() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    unsafe { localtime_r(&now, &mut tm) };
+    format!("{:02}:{:02}", tm.hour, tm.min)
+}
+
 struct Cpu { idle: u64, total: u64 }
 
 impl Cpu {
@@ -324,10 +343,10 @@ const X: usize = 30;
 const VX: usize = X + 6 * 4 * 9; // value column
 const L: usize = 46; // line height
 
-fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &ui::Ui) -> std::io::Result<()> {
-    sc.clear();
-    ui.draw_buttons(sc);
-    let mut y = 40;
+/// The information page.
+fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &mut ui::Ui) -> std::io::Result<()> {
+    ui.draw(sc); // the header
+    let mut y = 150;
     let line = |sc: &mut Screen, y: &mut usize, label: &str, value: &str, c: Rgb| {
         sc.text(X, *y, label, GREY, 4);
         sc.text(VX, *y, value, c, 4);
@@ -401,7 +420,7 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &ui::Ui) -> std::io::Result<()> {
     let tc = if temp >= 45.0 { RED } else if temp >= 40.0 { YELLOW } else { WHITE };
     let chg = charger_temp().map(|t| format!("  CHG {t:.0} C")).unwrap_or_default(); // the SN2400 charger
     line(sc, &mut y, "TEMP", &format!("{temp:.1} C{chg}"), tc);
-    // Five lines at most here: the button of Claude Code is below.
+    // Six lines fit here.
     let volt = format!("{:.2} V", num(&format!("{BAT}voltage_now")) as f64 / 1e6);
     if fs::metadata(format!("{BAT}current_now")).is_ok() {
         line(sc, &mut y, "POWER", &format!("{volt}  {} MA", num(&format!("{BAT}current_now")) / 1000), WHITE);
@@ -470,7 +489,8 @@ fn main() {
     let mut ui = ui::Ui::new();
     let bl = backlight();
     if args.iter().any(|a| a == "--once") {
-        if let Err(e) = draw(&mut sc, &mut cpu, &ui) {
+        ui.open_info();
+        if let Err(e) = draw(&mut sc, &mut cpu, &mut ui) {
             eprintln!("statusd: {e}");
         }
         return;
@@ -500,7 +520,7 @@ fn main() {
 
     let every = Duration::from_secs(EVERY);
     let mut used = Instant::now(); // when the screen came on or was last touched
-    let mut drawn = Instant::now(); // the last status page, or the last CPU sample while dark
+    let mut drawn = Instant::now(); // the last information page, or the last look at the home screen and the CPU
     let (mut was_on, mut waking) = (false, false);
     let (mut streamed, mut shown) = (false, Instant::now()); // Claude said something not drawn yet; the last drawing
     loop {
@@ -535,9 +555,9 @@ fn main() {
                     }
                 }
                 Msg::Claude(run, e) => {
-                    let was = ui.chat.status();
+                    let was = ui.news();
                     let waits = ui.chat.event(run, e);
-                    streamed |= !ui.on_status() || ui.chat.status() != was;
+                    streamed |= ui.on_claude() || (ui.on_home() && ui.news() != was);
                     if waits {
                         used = Instant::now();
                         if !screen_on(&bl) {
@@ -546,9 +566,9 @@ fn main() {
                     }
                 }
                 Msg::Cli(run, e) => {
-                    let was = ui.cli.status();
+                    let was = ui.news();
                     ui.cli.event(run, e);
-                    streamed |= ui.on_cli() || (ui.on_status() && ui.cli.status() != was);
+                    streamed |= ui.on_cli() || (ui.on_home() && ui.news() != was);
                 }
                 Msg::Hear(run, e) => {
                     ui.hear_event(run, e);
@@ -560,12 +580,12 @@ fn main() {
                 }
                 Msg::Wifi(wifi::Event::View(v)) => {
                     ui.set_view(v);
-                    dirty |= !ui.on_status();
+                    dirty |= ui.stale() || !(ui.on_home() || ui.on_info());
                 }
                 Msg::Wifi(wifi::Event::Done(ssid, r)) => {
                     ui.done(ssid, r);
                     used = Instant::now(); // time to read the result
-                    dirty |= !ui.on_status();
+                    dirty |= !(ui.on_home() || ui.on_info());
                 }
             }
         }
@@ -590,19 +610,26 @@ fn main() {
             }
             continue;
         }
-        if ui.on_status() {
+        if ui.on_info() {
             if dirty || due {
                 drawn = Instant::now();
                 shown = drawn;
-                if let Err(e) = draw(&mut sc, &mut cpu, &ui) {
+                if let Err(e) = draw(&mut sc, &mut cpu, &mut ui) {
                     eprintln!("statusd: {e}");
                 }
             }
-        } else if dirty {
-            shown = Instant::now();
-            ui.draw(&mut sc);
-            if let Err(e) = sc.show() {
-                eprintln!("statusd: {e}");
+        } else {
+            if due {
+                cpu.busy();
+                drawn = Instant::now();
+                dirty |= ui.stale();
+            }
+            if dirty {
+                shown = Instant::now();
+                ui.draw(&mut sc);
+                if let Err(e) = sc.show() {
+                    eprintln!("statusd: {e}");
+                }
             }
         }
         let off = if ui.on_claude() { off_after.max(CHAT_OFF_AFTER) } else { off_after };

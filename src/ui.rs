@@ -1,7 +1,8 @@
-//! The pages: settings, the wifi list, the password keyboard, a page to try Vietnamese typing, the PIN,
-//! and the frame and keyboard of the Claude Code page (cli.rs) and the older chat page (chat.rs). Portrait, 720 wide.
+//! The pages: the home screen (drawn by home.rs), settings, the wifi list, the password keyboard, a page to try
+//! Vietnamese typing, the header of the information page (main.rs draws the rest), the PIN, and the frame and keyboard of the Claude Code page (cli.rs) and the older chat page (chat.rs). Portrait, 720 wide.
 use crate::chat::{Chat, Tap};
 use crate::cli::{self, Cli};
+use crate::home::{self, App, Bar};
 use crate::ime::{Ime, Words};
 use crate::pin::{self, Pin};
 use crate::touch::Touch;
@@ -44,8 +45,9 @@ enum Shift {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Page {
-    Status,
+    Home,
     Settings,
+    Info,
     Wifi,
     Password { ssid: Vec<u8>, text: String },
     Try,
@@ -57,8 +59,7 @@ enum Page {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Target {
-    Gear,
-    Claude,
+    App(App),
     PinOk,
     Chat(Tap),
     Terminal,
@@ -67,6 +68,7 @@ enum Target {
     Back,
     WifiRow,
     TryRow,
+    InfoRow,
     Clear,
     Vi,
     Offer(usize),
@@ -82,12 +84,11 @@ enum Target {
 }
 
 pub type Rect = (f32, f32, f32, f32);
-const CLAUDE: Rect = (24.0, 1144.0, 672.0, 116.0);
-const GEAR: Rect = (570.0, 0.0, 150.0, 140.0);
 const BACK: Rect = (0.0, 0.0, 150.0, 140.0);
 const BACK_CLI: Rect = (0.0, 0.0, 400.0, 90.0);
 const WIFI_ROW: Rect = (24.0, 160.0, 672.0, 110.0);
 const TRY_ROW: Rect = (24.0, 290.0, 672.0, 110.0);
+const INFO_ROW: Rect = (24.0, 420.0, 672.0, 110.0);
 const RESCAN: Rect = (510.0, 20.0, 190.0, 100.0);
 const FIELD: Rect = (24.0, 230.0, 672.0, 110.0);
 const EYE: Rect = (546.0, 230.0, 150.0, 110.0);
@@ -100,6 +101,7 @@ pub fn inside(r: Rect, x: f32, y: f32) -> bool {
 pub struct Ui {
     font: Option<FontVec>,
     page: Page,
+    bar: Bar, // the row on top of the home screen, as it was drawn
     pub view: View,
     note: Option<(String, bool)>, // the message on the wifi pages; true: an error
     layer: Layer,
@@ -113,9 +115,14 @@ pub struct Ui {
     offers: Vec<String>,
     pub cli: Cli,
     pub chat: Chat,
-    old: bool, // the button opens the chat page: STATUSD_CHAT=1
+    old: bool, // Claude's icon opens the chat page: STATUSD_CHAT=1
     pin: Pin,
     unlocked: bool, // the PIN was typed since the screen came on
+}
+
+/// The first page: without the font nothing but the information page can be read.
+fn front(font: &Option<FontVec>) -> Page {
+    if font.is_some() { Page::Home } else { Page::Info }
 }
 
 pub fn font() -> Option<FontVec> {
@@ -130,9 +137,10 @@ impl Ui {
     pub fn new() -> Ui {
         let font = font();
         if font.is_none() {
-            eprintln!("statusd: no {FONT}, so no settings");
+            eprintln!("statusd: no {FONT}, so only the information page");
         }
-        Ui { font, page: Page::Status, view: View::default(), note: None, layer: Layer::Letters, shift: Shift::Off,
+        let page = front(&font);
+        Ui { font, page, bar: Bar::default(), view: View::default(), note: None, layer: Layer::Letters, shift: Shift::Off,
             show: false, scroll: 0.0, held: Target::Nothing, from: None, repeat: None, ime: None, offers: Vec::new(),
             cli: Cli::standard(), chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
     }
@@ -187,14 +195,28 @@ impl Ui {
         due
     }
 
-    pub fn on_status(&self) -> bool {
-        self.page == Page::Status
+    pub fn on_home(&self) -> bool {
+        self.page == Page::Home
     }
 
-    /// Back to the status page; forgets a typed password and asks for the PIN again.
+    /// The information page: main.rs draws what is on it, and that starts programs.
+    pub fn on_info(&self) -> bool {
+        self.page == Page::Info
+    }
+
+    pub fn open_info(&mut self) {
+        self.open(Page::Info);
+    }
+
+    /// The home screen shows an older time, Wi-Fi or battery.
+    pub fn stale(&self) -> bool {
+        self.on_home() && self.bar != Bar::now(self.view.current.is_some())
+    }
+
+    /// Back to the home screen; forgets a typed password and asks for the PIN again.
     pub fn reset(&mut self) {
         self.unlocked = false;
-        self.open(Page::Status);
+        self.open(front(&self.font));
         self.note = None;
         self.held = Target::Nothing;
         self.from = None;
@@ -273,7 +295,8 @@ impl Ui {
     fn target(&self, x: f32, y: f32) -> Target {
         let t = |r, t| inside(r, x, y).then_some(t);
         match &self.page {
-            Page::Status => t(GEAR, Target::Gear).or(t(CLAUDE, Target::Claude)),
+            Page::Home => home::app_at(x, y).map(Target::App),
+            Page::Info => t(BACK, Target::Back),
             Page::Pin { .. } => t(BACK, Target::Back).or_else(|| self.key_at(x, y)),
             Page::Cli => t(BACK_CLI, Target::Back).or(t(cli::SMALLER, Target::Zoom(false))).or(t(cli::LARGER, Target::Zoom(true)))
                 .or(self.cli.on_terminal(y).then_some(Target::Terminal)).or_else(|| self.cli.key_at(x, y).map(Target::Special))
@@ -281,7 +304,8 @@ impl Ui {
             Page::Sessions => t(BACK, Target::Back).or_else(|| self.chat.list_target(x, y).map(Target::Chat)),
             Page::Chat if self.chat.typing && y >= OFFERS_Y => self.key_at(x, y).or_else(|| self.offer_at(x, y)),
             Page::Chat => t(BACK, Target::Back).or_else(|| self.chat.target(self.font.as_ref()?, x, y).map(Target::Chat)),
-            Page::Settings => t(BACK, Target::Back).or(t(WIFI_ROW, Target::WifiRow)).or(t(TRY_ROW, Target::TryRow)),
+            Page::Settings => t(BACK, Target::Back).or(t(WIFI_ROW, Target::WifiRow)).or(t(TRY_ROW, Target::TryRow))
+                .or(t(INFO_ROW, Target::InfoRow)),
             Page::Wifi => t(BACK, Target::Back).or(t(RESCAN, Target::Rescan)).or_else(|| {
                 let i = ((y - LIST_Y + self.scroll) / ROW) as usize;
                 (y >= LIST_Y && i < self.view.nets.len()).then_some(Target::Net(i))
@@ -361,7 +385,7 @@ impl Ui {
                 self.repeat = None;
                 let (fx, fy, _) = self.from.take()?;
                 let top = if self.on_cli() { cli::OFFERS_Y } else { KEYS_Y };
-                let slid = fy >= top && !matches!(held, Target::Chat(_) | Target::Claude | Target::Terminal) && (x - fx).hypot(y - fy) < SLIDE;
+                let slid = fy >= top && !matches!(held, Target::Chat(_) | Target::App(_) | Target::Terminal) && (x - fx).hypot(y - fy) < SLIDE;
                 if held != Target::Nothing && (slid || held == self.target(x, y)) {
                     return self.press(held);
                 }
@@ -372,9 +396,9 @@ impl Ui {
 
     fn press(&mut self, t: Target) -> Option<Job> {
         match t {
-            Target::Gear => self.open(Page::Settings),
-            Target::Claude if self.unlocked => self.open_claude(),
-            Target::Claude => self.open(Page::Pin { first: None, text: String::new() }),
+            Target::App(App::Settings) => self.open(Page::Settings),
+            Target::App(App::Claude) if self.unlocked => self.open_claude(),
+            Target::App(App::Claude) => self.open(Page::Pin { first: None, text: String::new() }),
             Target::PinOk => self.enter_pin(),
             Target::Terminal => self.cli.tap(),
             Target::Zoom(larger) => self.cli.zoom(larger),
@@ -411,13 +435,14 @@ impl Ui {
                 let p = match self.page {
                     Page::Sessions => Page::Chat,
                     Page::Password { .. } => Page::Wifi,
-                    Page::Wifi | Page::Try => Page::Settings,
-                    _ => Page::Status,
+                    Page::Wifi | Page::Try | Page::Info => Page::Settings,
+                    _ => front(&self.font),
                 };
                 self.note = None;
                 self.open(p);
             }
             Target::TryRow => self.open(Page::Try),
+            Target::InfoRow => self.open_info(),
             Target::Clear => {
                 if let Some(i) = &mut self.ime {
                     i.clear();
@@ -515,30 +540,32 @@ impl Ui {
         None
     }
 
-    /// The buttons on the status page.
-    pub fn draw_buttons(&self, sc: &mut Screen) {
-        let Some(f) = &self.font else { return };
-        gear(sc, 645.0, 68.0, 32.0, if self.held == Target::Gear { WHITE } else { GREY });
-        let (t, c) = if self.old { self.chat.status() } else { self.cli.status() };
-        round(sc, CLAUDE, 24.0, if self.held == Target::Claude { PRESSED } else { (40, 48, 74) });
-        text(sc, f, 56.0, 1200.0, 42.0, "Claude Code", WHITE);
-        text(sc, f, 56.0, 1240.0, 27.0, t, c);
-        text(sc, f, 648.0, 1218.0, 56.0, "›", WHITE);
+    /// The dot on Claude's icon: the colour of what it does, none while there is nothing to say.
+    pub fn news(&self) -> Option<Rgb> {
+        let (_, c) = if self.old { self.chat.status() } else { self.cli.status() };
+        (c != GREY).then_some(c)
     }
 
     pub fn draw(&mut self, sc: &mut Screen) {
+        sc.clear();
+        if self.on_home() {
+            self.bar = Bar::now(self.view.current.is_some());
+        }
         if let (Page::Chat, Some(f)) = (&self.page, &self.font) {
             self.chat.layout(f);
         }
         let Some(f) = &self.font else { return };
-        sc.clear();
         let bg = |t: Target| if self.held == t { PRESSED } else { PANEL };
         if let Page::Wifi = self.page {
             self.draw_list(sc, f);
         }
         let held = match self.held { Target::Chat(t) => Some(t), _ => None };
         let title = match &self.page {
-            Page::Status => return,
+            Page::Home => {
+                let held = match self.held { Target::App(a) => Some(a), _ => None };
+                return home::draw(sc, f, &self.bar, held, self.news());
+            }
+            Page::Info => "Thông tin máy".into(),
             Page::Cli => {
                 self.cli.draw(sc, f, match self.held { Target::Special(k) => Some(k), _ => None });
                 self.draw_offers(sc, f);
@@ -593,6 +620,9 @@ impl Ui {
                 round(sc, TRY_ROW, 20.0, bg(Target::TryRow));
                 text(sc, f, 54.0, 359.0, 40.0, "Gõ thử tiếng Việt", WHITE);
                 text(sc, f, 648.0, 360.0, 48.0, "›", GREY);
+                round(sc, INFO_ROW, 20.0, bg(Target::InfoRow));
+                text(sc, f, 54.0, 489.0, 40.0, "Thông tin máy", WHITE);
+                text(sc, f, 648.0, 490.0, 48.0, "›", GREY);
             }
             Page::Try => self.draw_try(sc, f),
             Page::Cli | Page::Chat | Page::Sessions => {}
@@ -637,7 +667,7 @@ impl Ui {
                 }
                 self.draw_keys(sc, f);
             }
-            Page::Status => {}
+            Page::Home | Page::Info => {}
         }
     }
 
@@ -863,7 +893,7 @@ pub fn centered(sc: &mut Screen, f: &FontVec, cx: f32, y: f32, px: f32, s: &str,
 }
 
 /// Every pixel in a box, with how much of it the shape covers; d is the distance to its edge, negative inside.
-fn shape(sc: &mut Screen, r: Rect, c: Rgb, d: impl Fn(f32, f32) -> f32) {
+pub fn shape(sc: &mut Screen, r: Rect, c: Rgb, d: impl Fn(f32, f32) -> f32) {
     for y in r.1.floor() as i32..(r.1 + r.3).ceil() as i32 {
         for x in r.0.floor() as i32..(r.0 + r.2).ceil() as i32 {
             blend(sc, x, y, c, (0.5 - d(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0));
@@ -894,7 +924,7 @@ pub fn round(sc: &mut Screen, r: Rect, rad: f32, c: Rgb) {
     }
 }
 
-fn line(sc: &mut Screen, a: (f32, f32), b: (f32, f32), w: f32, c: Rgb) {
+pub fn line(sc: &mut Screen, a: (f32, f32), b: (f32, f32), w: f32, c: Rgb) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let r = (a.0.min(b.0) - w, a.1.min(b.1) - w, dx.abs() + 2.0 * w, dy.abs() + 2.0 * w);
     shape(sc, r, c, |x, y| {
@@ -910,7 +940,8 @@ pub fn microphone(sc: &mut Screen, cx: f32, cy: f32, c: Rgb) {
     shape(sc, (cx - 2.0, cy + 11.0, 4.0, 7.0), c, |x, _| (x - cx).abs() - 1.5);
     round(sc, (cx - 8.0, cy + 17.0, 16.0, 3.0), 1.5, c);
 }
-fn gear(sc: &mut Screen, cx: f32, cy: f32, r: f32, c: Rgb) {
+
+pub fn gear(sc: &mut Screen, cx: f32, cy: f32, r: f32, c: Rgb) {
     shape(sc, (cx - r - 1.0, cy - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0), c, |x, y| {
         let (d, a) = ((x - cx).hypot(y - cy), (y - cy).atan2(x - cx));
         let edge = r * (0.86 + 0.14 * ((a * 8.0).cos() * 3.0).clamp(-1.0, 1.0));
@@ -938,6 +969,15 @@ mod tests {
         assert!(u.touch(Touch::Down(x, y)).is_none());
         u.touch(Touch::Up(x, y))
     }
+    fn place(a: App) -> (f32, f32) {
+        let all = (0..H as i32).step_by(20).flat_map(|y| (0..W as i32).step_by(20).map(move |x| (x as f32, y as f32)));
+        all.filter(|p| home::app_at(p.0, p.1) == Some(a)).nth(20).unwrap()
+    }
+    fn open_app(u: &mut Ui, a: App) {
+        assert!(u.on_home());
+        let (x, y) = place(a);
+        assert!(tap(u, x, y).is_none());
+    }
     fn press_key(u: &mut Ui, t: Target) {
         let r = u.keys().into_iter().find(|k| k.0 == t).unwrap_or_else(|| panic!("{t:?}")).2;
         assert!(tap(u, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0).is_none());
@@ -962,7 +1002,7 @@ mod tests {
     #[test]
     fn labels_are_in_the_font() {
         let f = Ui::new().font.unwrap();
-        let mut s = "‹›…•□→·+−←↑↓⇧Cài đặt Chưa kết nối Dò lại Mật khẩu Hiện Ẩn Đang dò mạng nghe, chạm để dừng chuyển thành chữ… Không thấy sẵn sàng đã quay".to_string();
+        let mut s = "‹›…•□→·+−←↑↓⇧Cài đặt Chưa kết nối Dò lại Mật khẩu Hiện Ẩn Đang dò mạng nghe, chạm để dừng chuyển thành chữ… Không thấy sẵn sàng đã quay Thông tin máy Claude 0123456789:%".to_string();
         for l in [Layer::Letters, Layer::Digits, Layer::Symbols] {
             s.extend(keys(l, Shift::Off, Some(true), (KEYS_Y, KEY_H)).into_iter().map(|k| k.1));
         }
@@ -971,11 +1011,63 @@ mod tests {
         assert_eq!(s.chars().filter(|c| f.glyph_id(*c).0 == 0).collect::<String>(), "");
     }
     #[test]
+    fn from_home_and_back() {
+        let mut u = ui(vec![], None, &[]);
+        let mut sc = Screen { w: 720, h: 1280, stride: 2880, buf: vec![0; 2880 * 1280] };
+        let back = |u: &mut Ui| tap(u, 60.0, 70.0);
+        open_app(&mut u, App::Settings);
+        assert_eq!(u.page, Page::Settings);
+        tap(&mut u, 300.0, 470.0);
+        assert!(u.on_info() && !u.on_home() && !u.stale());
+        u.draw(&mut sc);
+        back(&mut u);
+        assert_eq!(u.page, Page::Settings);
+        back(&mut u);
+        assert!(u.on_home());
+        open_app(&mut u, App::Claude);
+        assert!(matches!(u.page, Page::Pin { .. }));
+        back(&mut u);
+        assert!(u.on_home() && !u.on_claude());
+        // A finger that leaves the icon opens nothing, wherever it lifts
+        let (a, b) = (place(App::Settings), place(App::Claude));
+        for to in [b, (a.0, 1200.0)] {
+            u.touch(Touch::Down(a.0, a.1));
+            u.touch(Touch::Move(to.0, to.1));
+            u.touch(Touch::Up(to.0, to.1));
+            assert!(u.on_home() && u.held == Target::Nothing);
+        }
+    }
+    #[test]
+    fn home_is_drawn_only_when_something_changed() {
+        let mut u = ui(vec![], None, &[]);
+        let mut sc = Screen { w: 720, h: 1280, stride: 2880, buf: vec![0; 2880 * 1280] };
+        assert!(u.stale()); // not drawn yet
+        // The minute may end between drawing and looking: then once more
+        assert!((0..2).any(|_| { u.draw(&mut sc); !u.stale() }));
+        u.view.current = Some(b"Home".to_vec());
+        assert!(u.stale());
+        assert!((0..2).any(|_| { u.draw(&mut sc); !u.stale() }));
+        u.open(Page::Settings);
+        u.view.current = None;
+        assert!(!u.stale()); // only the home screen has that row
+    }
+    #[test]
+    fn without_the_font_there_is_the_information_page() {
+        let mut u = ui(vec![], None, &[]);
+        u.font = None;
+        u.reset();
+        assert!(u.on_info() && !u.on_home());
+        assert!(tap(&mut u, 60.0, 70.0).is_none() && u.on_info());
+        let mut sc = Screen { w: 720, h: 1280, stride: 2880, buf: vec![9; 2880 * 1280] };
+        u.draw(&mut sc);
+        assert_eq!(sc.buf[..4], crate::px(BG)); // what was there before is gone
+    }
+    #[test]
     fn choosing_a_network() {
         let nets = vec![net("Home", Sec::Psk), net("old", Sec::Psk), net("new", Sec::Psk), net("cafe", Sec::Open), net("w3", Sec::Unsupported)];
         let mut u = ui(nets, Some(b"Home"), &[b"Home", b"old"]);
         let row = |i: usize| LIST_Y + ROW * (i as f32 + 0.5);
-        assert!(tap(&mut u, 645.0, 68.0).is_none());
+        open_app(&mut u, App::Settings);
         assert!(matches!(tap(&mut u, 300.0, 200.0), Some(Job::Scan)));
         assert!(tap(&mut u, 300.0, row(0)).is_none() && u.page == Page::Wifi);
         assert!(matches!(tap(&mut u, 300.0, row(1)), Some(Job::Connect { secret: None, .. })));
@@ -996,7 +1088,7 @@ mod tests {
         assert_eq!(u.page, Page::Password { ssid: b"new".to_vec(), text: String::new() });
         assert_eq!(u.note, Some(("Sai mật khẩu, đã quay lại Home".into(), true)));
         u.reset();
-        assert!(u.on_status() && u.note.is_none());
+        assert!(u.on_home() && u.note.is_none());
     }
     #[test]
     fn a_request_replaces_the_keyboard() {
@@ -1024,7 +1116,7 @@ mod tests {
             s.chars().for_each(|c| press_key(u, Target::Key(c)));
             press_key(u, Target::PinOk);
         };
-        let claude = |u: &mut Ui| tap(u, 300.0, 1200.0);
+        let claude = |u: &mut Ui| open_app(u, App::Claude);
         claude(&mut u);
         digits(&mut u, "123"); // too short
         digits(&mut u, "1234");
@@ -1037,7 +1129,7 @@ mod tests {
         claude(&mut u);
         assert!(u.on_cli()); // the screen stayed on
         u.reset(); // it went dark
-        assert!(u.on_status());
+        assert!(u.on_home());
         claude(&mut u);
         digits(&mut u, "1111");
         assert!(!u.on_claude() && u.note.is_some());
@@ -1082,13 +1174,13 @@ mod tests {
         u.touch(Touch::Up(500.0, 826.0));
         assert!(!u.repeating());
         u.reset();
-        assert!(u.on_status());
+        assert!(u.on_home());
     }
     #[test]
     fn trying_vietnamese() {
         let mut u = ui(vec![], None, &[]);
         u.set_words(&Words::load());
-        tap(&mut u, 645.0, 68.0);
+        open_app(&mut u, App::Settings);
         tap(&mut u, 300.0, 340.0);
         assert_eq!(u.page, Page::Try);
         press_key(&mut u, Target::Shift);

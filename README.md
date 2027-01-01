@@ -1,8 +1,8 @@
 # statusd
 
-The screen of a phone that runs Linux as a small always-on server, drawn straight into `/dev/fb0`: a status page
-(time, network, CPU, RAM, disk, battery), Wi-Fi settings, a keyboard that types Vietnamese, and Claude Code behind a
-PIN. Written in Rust, one static aarch64 program for every phone.
+The screen of a phone that runs Linux as a small always-on server, drawn straight into `/dev/fb0`: a home screen with
+apps in a grid. For now these are Settings (Wi-Fi, a keyboard that types Vietnamese, and a page about the phone: network,
+CPU, RAM, disk, battery) and Claude Code behind a PIN. Written in Rust, one static aarch64 program for every phone.
 
 | Phone | `DEVICE` | System | State |
 |---|---|---|---|
@@ -28,16 +28,19 @@ rc-service statusd restart
 ```
 
 The screen turns off 60 s after it came on or was last touched (`--off-after N`, 0 never).
-`statusd --once` draws the status page once; `--type` types stdin as Telex; `--connect SSID` joins a network, with the
+`statusd --once` draws the information page once; `--type` types stdin as Telex; `--connect SSID` joins a network, with the
 password on stdin.
 
 ## The pages
 
-- **The status page** redraws every 5 s while the backlight is on. It leaves out what a phone does not have.
-- **The gear** opens the settings. *Wi-Fi* lists the networks around, joins one with the password typed on the screen
+- **The home screen** has the time, Wi-Fi and the battery on top, and the apps below. It looks every 5 s while the
+  backlight is on, and draws only when something changed. The screen going off leads back to it.
+- **Cài đặt** opens the settings. *Wi-Fi* lists the networks around, joins one with the password typed on the screen
   keyboard, and goes back to the network before when the new one does not work. *Gõ thử tiếng Việt* is a page to try
-  the keyboard: Telex, with word suggestions.
-- **Claude Code** at the bottom opens the installed `claude` on a terminal with that keyboard, behind a PIN that is
+  the keyboard: Telex, with word suggestions. *Thông tin máy* is the information page: it redraws every 5 s and leaves
+  out what a phone does not have.
+- **Claude** has a dot while there is something to say: yellow when it waits for an answer, green when it is done, blue
+  while it works. It opens the installed `claude` on a terminal with that keyboard, behind a PIN that is
   asked again whenever the screen went off. statusd is root, but `claude` runs as the user who installed it: statusd
   starts `/opt/work/start_claude.command`, which changes to the owner of `/opt/work` and reads
   `CLAUDE_CODE_OAUTH_TOKEN` from `/opt/work/.env` (`STATUSD_CLAUDE` names another program). Install Claude Code as that
@@ -56,12 +59,17 @@ setup, outside this repository:
 |---|---|
 | `/usr/local/bin/display on\|off` | turning the screen on and off; the Power key should call the same |
 | `wpa_supplicant` on `wlan0` with `-C /run/wpa_supplicant`, and `udhcpc` with its pid in `/run/udhcpc.wlan0.pid` | the Wi-Fi page; with NetworkManager or iwd in charge of `wlan0` it does not work |
-| `iw` | the network's name and signal on the status page |
-| `usb0` with a `/32` address (LAN) and a `/30` address (link to the host) | the network lines of the status page |
+| `iw` | the network's name and signal on the information page |
+| `usb0` with a `/32` address (LAN) and a `/30` address (link to the host) | the network lines of the information page |
 | `/opt/work`, owned by the user who runs Claude Code | the Claude Code page |
 
 Files of its own: `/usr/local/share/statusd` (typing tables, a font, the speech model), `/var/lib/statusd` (PIN, zoom,
 learned words), `/run/statusd` and `/var/log/statusd.log`.
+
+## Another app
+
+Add it to `App` and `APPS` in `src/home.rs`, with its name, colour and sign. In `src/ui.rs` give it a page (`Page`) and say
+in `press` what `Target::App` opens.
 
 ## Another phone
 

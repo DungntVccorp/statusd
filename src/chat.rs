@@ -176,7 +176,7 @@ impl Chat {
         self.typing = false;
     }
 
-    /// For the button on the status page; true: somebody has to answer.
+    /// For the icon on the home screen; true: somebody has to answer.
     pub fn status(&self) -> (&'static str, Rgb) {
         if !self.asks.is_empty() {
             ("Cần bạn trả lời", YELLOW)

@@ -1,5 +1,5 @@
 //! The Claude Code page: the installed `claude` on a terminal, drawn as it is. Nothing here depends on what it shows,
-//! so it can be updated freely; only the line on the status page takes hints from its title and a hook.
+//! so it can be updated freely; only the dot on the home screen takes hints from its title and a hook.
 //! pty.rs runs it, ui.rs has the keyboard and the PIN.
 use crate::claude::{DIR, HOME, PATH};
 use crate::hear::{self, Hear};
@@ -360,7 +360,7 @@ impl Cli {
         self.deaf();
     }
 
-    /// For the button on the status page.
+    /// For the icon on the home screen.
     pub fn status(&self) -> (&'static str, Rgb) {
         if self.asks {
             ("Cần bạn trả lời", YELLOW)

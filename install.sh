@@ -22,8 +22,8 @@ put "$here/statusd" /usr/local/sbin/statusd
 put "$here/deploy/$device/statusd.initd" /etc/init.d/statusd
 
 # Inter for the text, JetBrains Mono and DejaVu for Claude Code's terminal.
-# Without the fonts only the status page is left, without its buttons.
-apk add font-inter font-jetbrains-mono font-dejavu || echo "install: no fonts, statusd shows the status page only" >&2
+# Without the fonts only the information page is left.
+apk add font-inter font-jetbrains-mono font-dejavu || echo "install: no fonts, statusd shows the information page only" >&2
 cp /usr/share/fonts/dejavu/DejaVuSans.ttf "$share/" 2>/dev/null || true
 cp "$here"/data/* "$share/" 2>/dev/null || echo "install: no data, typing Vietnamese is left out" >&2
 if [ -f "$here/hear" ]; then

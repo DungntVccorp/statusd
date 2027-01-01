@@ -1,5 +1,5 @@
 #!/sbin/openrc-run
-description="Status page on the screen, with Wi-Fi settings and Claude Code behind a PIN"
+description="Home screen with Settings and, behind a PIN, Claude Code"
 command="/usr/local/sbin/statusd"
 command_background=true
 pidfile="/run/statusd.pid"
