@@ -1,8 +1,9 @@
-//! statusd: the home screen of a phone that runs Linux as a small server: a grid of apps, for now Settings and Claude Code.
+//! statusd: the home screen of a phone that runs Linux as a small server: a grid of apps, for now Settings, Claude Code
+//! and a terminal.
 //!
 //! One program for every phone: what a phone has (panel size, battery, charger, Wi-Fi) is looked up while it runs,
 //! and what differs in the system around it is in deploy/. The pages are laid out for 720x1280, the VNPT Lotus S3's
-//! panel; a larger one, like the iPhone 6's (750x1334), shows them in its middle. Text goes straight into /dev/fb0
+//! panel; a larger one, like the iPhone 6's (750x1334), shows them in its middle, the home screen at its top. Text goes straight into /dev/fb0
 //! (XRGB8888), without a text console.
 //! home.rs has the home screen. It is looked at every EVERY seconds, drawn when something changed, and only while the
 //! backlight is on (display on/off, Power key). statusd turns the screen off OFF_AFTER (60) seconds after it came on or
@@ -15,7 +16,8 @@
 //! font it is the only page; statusd --once draws it once.
 //! Claude opens Claude Code behind a PIN: cli.rs has the page, pty.rs runs it, pin.rs the PIN.
 //! Claude Code runs as the user who installed it, through /opt/work/start_claude.command (STATUSD_CLAUDE names another program).
-//! hear.rs lets the user talk to it: a program of its own, hear/, turns speech into text. It needs a microphone
+//! Terminal opens a shell of that same user, on a page of the same kind and behind the same PIN.
+//! hear.rs lets the user talk to them: a program of its own, hear/, turns speech into text. It needs a microphone
 //! that Linux knows (a sound card that records): without one the key only says so.
 //! The older chat page (chat.rs, claude.rs) opens instead with STATUSD_CHAT=1.
 //! ime.rs types Vietnamese, with the core of Ngó Sen (https://github.com/ngosen/ngosen), GPL-3.0-or-later,
@@ -105,7 +107,8 @@ struct Screen {
     buf: Vec<u8>,
 }
 
-/// The panel itself, and where the drawing sits on it: in the middle, the rest stays in the background colour.
+/// The panel itself, and where the drawing sits on it: in the middle (the home screen: at the top), the rest in the
+/// background colour.
 struct Panel {
     w: usize,
     h: usize,
@@ -113,6 +116,19 @@ struct Panel {
     x: usize,
     y: usize,
     out: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Panel {
+    /// Draws the page into out, from line y on, with nothing above and below it.
+    fn place(&self, out: &mut [u8], sc: &Screen, y: usize) {
+        let (above, rest) = out.split_at_mut(y * self.stride);
+        let (page, below) = rest.split_at_mut(sc.h * self.stride);
+        above.chunks_exact_mut(4).chain(below.chunks_exact_mut(4)).for_each(|p| p.copy_from_slice(&px(BG)));
+        let (at, n) = (self.x * 4, sc.w * 4);
+        for (to, from) in page.chunks_exact_mut(self.stride).zip(sc.buf.chunks_exact(sc.stride)) {
+            to[at..at + n].copy_from_slice(&from[..n]);
+        }
+    }
 }
 
 static PANEL: std::sync::OnceLock<Panel> = std::sync::OnceLock::new();
@@ -168,14 +184,11 @@ impl Screen {
         self.rect(x, y, (w as f64 * frac.clamp(0.0, 1.0)) as usize, h, c);
     }
 
-    fn show(&self) -> std::io::Result<()> {
+    /// top: at the upper edge of the panel, not in the middle.
+    fn show(&self, top: bool) -> std::io::Result<()> {
         let Some(p) = PANEL.get() else { return Ok(()) };
         let mut out = p.out.lock().unwrap();
-        let n = self.w * 4;
-        for y in 0..self.h {
-            let at = (p.y + y) * p.stride + p.x * 4;
-            out[at..at + n].copy_from_slice(&self.buf[y * self.stride..y * self.stride + n]);
-        }
+        p.place(&mut out, self, if top { 0 } else { p.y });
         fs::OpenOptions::new().write(true).open(FB)?.write_all_at(&out, 0)
     }
 }
@@ -409,7 +422,7 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &mut ui::Ui) -> std::io::Result<()> 
     y += L;
     if fs::metadata(BAT).is_err() {
         line(sc, &mut y, "STATE", "NO DRIVER YET", YELLOW);
-        return sc.show();
+        return sc.show(false);
     }
     let cap = num(&format!("{BAT}capacity"));
     let c = if cap <= 20 { RED } else if cap <= 40 { YELLOW } else { GREEN };
@@ -437,7 +450,7 @@ fn draw(sc: &mut Screen, cpu: &mut Cpu, ui: &mut ui::Ui) -> std::io::Result<()> 
     } else if let Some(ask) = usb_ask() {
         line(sc, &mut y, "USB ASK", &ask, WHITE); // without that band: what chargectl asks the host for
     }
-    sc.show()
+    sc.show(false)
 }
 
 enum Msg {
@@ -445,8 +458,8 @@ enum Msg {
     Wifi(wifi::Event),
     Words(ime::Words),
     Claude(u32, claude::Event),
-    Cli(u32, pty::Event),
-    Hear(u32, hear::Event),
+    Cli(usize, u32, pty::Event), // first the place in Ui::cli
+    Hear(usize, u32, hear::Event),
 }
 
 fn display(s: &str) {
@@ -501,21 +514,16 @@ fn main() {
     let t = tx.clone();
     // Fingers come in panel pixels; the pages start at the margin.
     let (panel, margin) = PANEL.get().map_or(((sc.w, sc.h), (0.0, 0.0)), |p| ((p.w, p.h), (p.x as f32, p.y as f32)));
-    touch::spawn(panel, move |e| {
-        let (dx, dy) = margin;
-        t.send(Msg::Touch(match e {
-            Touch::Down(x, y) => Touch::Down(x - dx, y - dy),
-            Touch::Move(x, y) => Touch::Move(x - dx, y - dy),
-            Touch::Up(x, y) => Touch::Up(x - dx, y - dy),
-        })).is_ok()
-    });
+    touch::spawn(panel, move |e| t.send(Msg::Touch(e)).is_ok());
     let t = tx.clone();
     std::thread::spawn(move || t.send(Msg::Words(ime::Words::load())));
     let t = tx.clone();
     ui.chat.listen(chat::tell(move |run, e| t.send(Msg::Claude(run, e)).is_ok()));
-    let (t, h) = (tx.clone(), tx.clone());
-    ui.cli.listen(std::sync::Arc::new(move |run, e| t.send(Msg::Cli(run, e)).is_ok()),
-        std::sync::Arc::new(move |run, e| h.send(Msg::Hear(run, e)).is_ok()));
+    for (i, c) in ui.cli.iter_mut().enumerate() {
+        let (t, h) = (tx.clone(), tx.clone());
+        c.listen(std::sync::Arc::new(move |run, e| t.send(Msg::Cli(i, run, e)).is_ok()),
+            std::sync::Arc::new(move |run, e| h.send(Msg::Hear(i, run, e)).is_ok()));
+    }
     let jobs = wifi::spawn(move |e| tx.send(Msg::Wifi(e)).is_ok());
 
     let every = Duration::from_secs(EVERY);
@@ -526,7 +534,7 @@ fn main() {
     loop {
         let mut dirty = ui.tick();
         ui.chat.tick();
-        if ui.cli.tick() {
+        if ui.cli.iter_mut().fold(false, |asks, c| c.tick() || asks) {
             dirty = true;
             used = Instant::now();
             if !screen_on(&bl) {
@@ -538,6 +546,7 @@ fn main() {
         for m in first.into_iter().chain(rx.try_iter()) {
             match m {
                 Msg::Touch(t) => {
+                    let t = t.less(margin.0, if ui.on_home() { 0.0 } else { margin.1 });
                     used = Instant::now();
                     if matches!(t, Touch::Down(..)) && !screen_on(&bl) {
                         display("on");
@@ -565,13 +574,13 @@ fn main() {
                         }
                     }
                 }
-                Msg::Cli(run, e) => {
+                Msg::Cli(i, run, e) => {
                     let was = ui.news();
-                    ui.cli.event(run, e);
-                    streamed |= ui.on_cli() || (ui.on_home() && ui.news() != was);
+                    ui.cli[i].event(run, e);
+                    streamed |= (ui.on_cli() && ui.at() == i) || (ui.on_home() && ui.news() != was);
                 }
-                Msg::Hear(run, e) => {
-                    ui.hear_event(run, e);
+                Msg::Hear(i, run, e) => {
+                    ui.hear_event(i, run, e);
                     streamed |= ui.on_cli();
                 }
                 Msg::Words(w) => {
@@ -627,7 +636,7 @@ fn main() {
             if dirty {
                 shown = Instant::now();
                 ui.draw(&mut sc);
-                if let Err(e) = sc.show() {
+                if let Err(e) = sc.show(ui.on_home()) {
                     eprintln!("statusd: {e}");
                 }
             }
@@ -636,5 +645,23 @@ fn main() {
         if !off_after.is_zero() && used.elapsed() >= off && ui.view.connecting.is_none() {
             display("off");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_page_moves_on_a_larger_panel() {
+        let p = Panel { w: 4, h: 6, stride: 20, x: 1, y: 2, out: Vec::new().into() }; // a stride wider than the panel
+        let sc = Screen { w: 2, h: 2, stride: 8, buf: px(WHITE).repeat(4) };
+        let mut out = px(BG).repeat(5 * 6);
+        let white = |out: &[u8]| out.chunks(4).enumerate().filter(|c| c.1 == px(WHITE)).map(|c| (c.0 % 5, c.0 / 5)).collect::<Vec<_>>();
+        p.place(&mut out, &sc, p.y);
+        assert_eq!(white(&out), [(1, 2), (2, 2), (1, 3), (2, 3)]);
+        p.place(&mut out, &sc, 0); // nothing of the page before is left
+        assert_eq!(white(&out), [(1, 0), (2, 0), (1, 1), (2, 1)]);
+        p.place(&mut out, &sc, p.y);
+        assert_eq!(white(&out), [(1, 2), (2, 2), (1, 3), (2, 3)]);
     }
 }

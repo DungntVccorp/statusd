@@ -1,5 +1,6 @@
 //! The pages: the home screen (drawn by home.rs), settings, the wifi list, the password keyboard, a page to try
-//! Vietnamese typing, the header of the information page (main.rs draws the rest), the PIN, and the frame and keyboard of the Claude Code page (cli.rs) and the older chat page (chat.rs). Portrait, 720 wide.
+//! Vietnamese typing, the header of the information page (main.rs draws the rest), the PIN, and the frame and keyboard
+//! of Claude Code and the terminal (cli.rs) and of the older chat page (chat.rs). Portrait, 720 wide.
 use crate::chat::{Chat, Tap};
 use crate::cli::{self, Cli};
 use crate::home::{self, App, Bar};
@@ -13,6 +14,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+pub const CLAUDE: usize = 0; // places in Ui::cli
+pub const SHELL: usize = 1;
 const FONT: &str = "/usr/share/fonts/inter/InterVariable.ttf";
 pub const W: f32 = 720.0;
 pub const H: f32 = 1280.0;
@@ -51,8 +54,8 @@ enum Page {
     Wifi,
     Password { ssid: Vec<u8>, text: String },
     Try,
-    Pin { first: Option<String>, text: String }, // first: a new PIN, to be typed again
-    Cli,
+    Pin { app: App, first: Option<String>, text: String }, // app: what it opens; first: a new PIN, to be typed again
+    Cli(usize), // the place in Ui::cli
     Chat,
     Sessions,
 }
@@ -113,7 +116,7 @@ pub struct Ui {
     repeat: Option<Instant>, // when Delete, held down, deletes again
     ime: Option<Ime>, // None until the word lists are loaded
     offers: Vec<String>,
-    pub cli: Cli,
+    pub cli: [Cli; 2], // CLAUDE and SHELL
     pub chat: Chat,
     old: bool, // Claude's icon opens the chat page: STATUSD_CHAT=1
     pin: Pin,
@@ -142,27 +145,32 @@ impl Ui {
         let page = front(&font);
         Ui { font, page, bar: Bar::default(), view: View::default(), note: None, layer: Layer::Letters, shift: Shift::Off,
             show: false, scroll: 0.0, held: Target::Nothing, from: None, repeat: None, ime: None, offers: Vec::new(),
-            cli: Cli::standard(), chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
+            cli: Cli::all(), chat: Chat::new(), old: std::env::var_os("STATUSD_CHAT").is_some(), pin: Pin::new(pin::FILE), unlocked: false }
     }
 
     pub fn set_words(&mut self, w: &Words) {
         self.ime = Some(Ime::new(w));
         self.chat.ime = Some(Ime::new(w));
-        self.cli.ime = Some(Ime::new(w));
+        self.cli.iter_mut().for_each(|c| c.set_words(w));
     }
 
     /// The text field of this page.
     fn field(&mut self) -> Option<&mut Ime> {
-        match self.page { Page::Chat => self.chat.ime.as_mut(), Page::Cli => self.cli.ime.as_mut(), _ => self.ime.as_mut() }
+        match self.page { Page::Chat => self.chat.ime.as_mut(), Page::Cli(i) => self.cli[i].ime.as_mut(), _ => self.ime.as_mut() }
     }
 
-    /// The Claude pages: the screen stays on longer.
+    /// Claude's pages and the terminal: the screen stays on longer.
     pub fn on_claude(&self) -> bool {
         self.on_cli() || self.on_chat()
     }
 
     pub fn on_cli(&self) -> bool {
-        self.page == Page::Cli
+        matches!(self.page, Page::Cli(_))
+    }
+
+    /// The place of the terminal page that is open; of Claude's when there is none.
+    pub fn at(&self) -> usize {
+        if let Page::Cli(i) = self.page { i } else { CLAUDE }
     }
 
     fn on_chat(&self) -> bool {
@@ -233,17 +241,24 @@ impl Ui {
             i.clear();
         }
         if self.page == Page::Chat { self.chat.show() } else { self.chat.hide() }
-        if self.page == Page::Cli { self.cli.show() } else { self.cli.hide() }
+        for (i, c) in self.cli.iter_mut().enumerate() {
+            if self.page == Page::Cli(i) { c.show() } else { c.hide() }
+        }
     }
 
-    fn open_claude(&mut self) {
-        self.open(if self.old { Page::Chat } else { Page::Cli });
+    fn open_app(&mut self, a: App) {
+        self.open(match a {
+            App::Settings => Page::Settings,
+            App::Claude if self.old => Page::Chat,
+            App::Claude => Page::Cli(CLAUDE),
+            App::Terminal => Page::Cli(SHELL),
+        });
     }
 
     /// The PIN was typed.
     fn enter_pin(&mut self) {
-        let Page::Pin { first, text } = &mut self.page else { return };
-        let (first, text) = (first.take(), std::mem::take(text));
+        let Page::Pin { app, first, text } = &mut self.page else { return };
+        let (app, first, text) = (*app, first.take(), std::mem::take(text));
         let bad = |t: String| Some((t, true));
         if self.pin.is_set() {
             if self.pin.check(&text) {
@@ -255,7 +270,7 @@ impl Ui {
             self.note = bad(format!("Cần ít nhất {} số", pin::MIN));
         } else if first.is_none() {
             self.note = None;
-            self.page = Page::Pin { first: Some(text), text: String::new() };
+            self.page = Page::Pin { app, first: Some(text), text: String::new() };
         } else if first.as_ref() != Some(&text) {
             self.note = bad("Hai lần không giống nhau, nhập lại từ đầu".into());
         } else {
@@ -266,7 +281,7 @@ impl Ui {
         }
         if self.unlocked {
             self.note = None;
-            self.open_claude();
+            self.open_app(app);
         }
     }
 
@@ -298,8 +313,8 @@ impl Ui {
             Page::Home => home::app_at(x, y).map(Target::App),
             Page::Info => t(BACK, Target::Back),
             Page::Pin { .. } => t(BACK, Target::Back).or_else(|| self.key_at(x, y)),
-            Page::Cli => t(BACK_CLI, Target::Back).or(t(cli::SMALLER, Target::Zoom(false))).or(t(cli::LARGER, Target::Zoom(true)))
-                .or(self.cli.on_terminal(y).then_some(Target::Terminal)).or_else(|| self.cli.key_at(x, y).map(Target::Special))
+            Page::Cli(i) => t(BACK_CLI, Target::Back).or(t(cli::SMALLER, Target::Zoom(false))).or(t(cli::LARGER, Target::Zoom(true)))
+                .or(self.cli[*i].on_terminal(y).then_some(Target::Terminal)).or_else(|| self.cli[*i].key_at(x, y).map(Target::Special))
                 .or_else(|| self.key_at(x, y)).or_else(|| self.offer_at(x, y)),
             Page::Sessions => t(BACK, Target::Back).or_else(|| self.chat.list_target(x, y).map(Target::Chat)),
             Page::Chat if self.chat.typing && y >= OFFERS_Y => self.key_at(x, y).or_else(|| self.offer_at(x, y)),
@@ -322,8 +337,8 @@ impl Ui {
             Page::Pin { .. } => return pinpad(),
             Page::Try => self.ime.as_ref().map(|i| i.vi),
             Page::Chat => self.chat.ime.as_ref().map(|i| i.vi),
-            Page::Cli if !self.cli.typing => return Vec::new(),
-            Page::Cli => return keys(self.layer, self.shift, self.cli.ime.as_ref().map(|i| i.vi).or(Some(false)), (cli::KEYS_Y, cli::KEY_H)),
+            Page::Cli(i) if !self.cli[i].typing => return Vec::new(),
+            Page::Cli(i) => return keys(self.layer, self.shift, self.cli[i].ime.as_ref().map(|i| i.vi).or(Some(false)), (cli::KEYS_Y, cli::KEY_H)),
             _ => None,
         };
         keys(self.layer, self.shift, vi, (KEYS_Y, KEY_H))
@@ -341,7 +356,7 @@ impl Ui {
     fn offer_cells(&self) -> Vec<(usize, Rect)> {
         let Some(f) = &self.font else { return Vec::new() };
         let (y, h) = if self.on_cli() { (cli::OFFERS_Y, cli::OFFERS_H) } else { (OFFERS_Y, OFFERS_H) };
-        if self.on_cli() && !self.cli.typing {
+        if self.on_cli() && !self.cli[self.at()].typing {
             return Vec::new();
         }
         let mut x = 20.0;
@@ -360,7 +375,7 @@ impl Ui {
                 self.held = self.target(x, y);
                 let list = self.page == Page::Sessions;
                 self.from = Some((x, y, if self.on_chat() { self.chat.grab(list, y) } else { self.scroll }));
-                self.cli.grab();
+                self.cli[self.at()].grab();
                 let again = matches!(self.held, Target::Delete | Target::Special(cli::Key::Left | cli::Key::Right | cli::Key::Up | cli::Key::Down));
                 self.repeat = again.then(|| Instant::now() + Duration::from_millis(450));
             }
@@ -373,8 +388,8 @@ impl Ui {
                     && !(self.page == Page::Chat && self.chat.typing && fy >= OFFERS_Y) {
                     self.chat.drag(self.page == Page::Sessions, fy, s, y - fy);
                 }
-                if self.on_cli() && self.held == Target::Nothing && self.cli.on_terminal(fy) {
-                    self.cli.drag(x, y, y - fy);
+                if self.on_cli() && self.held == Target::Nothing && self.cli[self.at()].on_terminal(fy) {
+                    self.cli[self.at()].drag(x, y, y - fy);
                 }
                 if self.page == Page::Wifi && self.held == Target::Nothing {
                     self.scroll = (s + fy - y).clamp(0.0, self.max_scroll());
@@ -396,26 +411,25 @@ impl Ui {
 
     fn press(&mut self, t: Target) -> Option<Job> {
         match t {
-            Target::App(App::Settings) => self.open(Page::Settings),
-            Target::App(App::Claude) if self.unlocked => self.open_claude(),
-            Target::App(App::Claude) => self.open(Page::Pin { first: None, text: String::new() }),
+            Target::App(app) if self.unlocked || !app.guarded() => self.open_app(app),
+            Target::App(app) => self.open(Page::Pin { app, first: None, text: String::new() }),
             Target::PinOk => self.enter_pin(),
-            Target::Terminal => self.cli.tap(),
-            Target::Zoom(larger) => self.cli.zoom(larger),
+            Target::Terminal => self.cli[self.at()].tap(),
+            Target::Zoom(larger) => self.cli[self.at()].zoom(larger),
             Target::Special(k) => {
-                self.cli.special(k);
+                self.cli[self.at()].special(k);
                 self.offers.clear();
             }
             Target::Offer(n) if self.on_cli() => {
-                self.cli.pick(n);
+                self.cli[self.at()].pick(n);
                 self.cli_offers();
             }
             Target::Delete if self.on_cli() => {
-                self.cli.backspace();
+                self.cli[self.at()].backspace();
                 self.cli_offers();
             }
             Target::Key(c) if self.on_cli() => {
-                self.cli.key(c, self.shift != Shift::Off); // Shift and Enter: a new line
+                self.cli[self.at()].key(c, self.shift != Shift::Off); // Shift and Enter: a new line
                 self.cli_offers();
                 if self.shift == Shift::Once {
                     self.shift = Shift::Off;
@@ -514,16 +528,16 @@ impl Ui {
         None
     }
 
-    /// Something about what the user says to Claude Code.
-    pub fn hear_event(&mut self, run: u32, e: crate::hear::Event) {
-        self.cli.hear_event(run, e);
+    /// Something about what the user says to the program on the terminal page there.
+    pub fn hear_event(&mut self, at: usize, run: u32, e: crate::hear::Event) {
+        self.cli[at].hear_event(run, e);
         if self.on_cli() {
             self.cli_offers();
         }
     }
 
     fn cli_offers(&mut self) {
-        self.offers = self.cli.ime.as_mut().map(|i| i.suggestions()).unwrap_or_default();
+        self.offers = self.cli[self.at()].ime.as_mut().map(|i| i.suggestions()).unwrap_or_default();
     }
 
     fn choose(&mut self, n: Net) -> Option<Job> {
@@ -542,7 +556,7 @@ impl Ui {
 
     /// The dot on Claude's icon: the colour of what it does, none while there is nothing to say.
     pub fn news(&self) -> Option<Rgb> {
-        let (_, c) = if self.old { self.chat.status() } else { self.cli.status() };
+        let (_, c) = if self.old { self.chat.status() } else { self.cli[CLAUDE].status() };
         (c != GREY).then_some(c)
     }
 
@@ -566,13 +580,13 @@ impl Ui {
                 return home::draw(sc, f, &self.bar, held, self.news());
             }
             Page::Info => "Thông tin máy".into(),
-            Page::Cli => {
-                self.cli.draw(sc, f, match self.held { Target::Special(k) => Some(k), _ => None });
+            Page::Cli(i) => {
+                self.cli[*i].draw(sc, f, match self.held { Target::Special(k) => Some(k), _ => None });
                 self.draw_offers(sc, f);
                 self.draw_keys(sc, f);
                 String::new()
             }
-            Page::Pin { .. } => "Claude Code".into(),
+            Page::Pin { app, .. } => app.name().into(),
             Page::Chat => {
                 self.chat.draw(sc, f, held);
                 if self.chat.typing {
@@ -625,8 +639,8 @@ impl Ui {
                 text(sc, f, 648.0, 490.0, 48.0, "›", GREY);
             }
             Page::Try => self.draw_try(sc, f),
-            Page::Cli | Page::Chat | Page::Sessions => {}
-            Page::Pin { first, text: pin } => {
+            Page::Cli(_) | Page::Chat | Page::Sessions => {}
+            Page::Pin { first, text: pin, .. } => {
                 let new = !self.pin.is_set();
                 let t = match (new, first) { (false, _) => "Nhập mã PIN", (true, None) => "Đặt mã PIN mới", _ => "Nhập lại mã PIN" };
                 centered(sc, f, W / 2.0, 250.0, 46.0, t, WHITE);
@@ -637,7 +651,7 @@ impl Ui {
                 } else if let Some((t, _)) = &self.note {
                     centered(sc, f, W / 2.0, 460.0, 30.0, t, RED);
                 } else if new {
-                    centered(sc, f, W / 2.0, 460.0, 27.0, "Claude có toàn quyền trên máy này,", GREY);
+                    centered(sc, f, W / 2.0, 460.0, 27.0, "Claude và Terminal có toàn quyền trên máy này,", GREY);
                     centered(sc, f, W / 2.0, 498.0, 27.0, "nên cần mã PIN mỗi khi màn hình vừa tắt.", GREY);
                 }
                 self.draw_keys(sc, f);
@@ -1002,7 +1016,7 @@ mod tests {
     #[test]
     fn labels_are_in_the_font() {
         let f = Ui::new().font.unwrap();
-        let mut s = "‹›…•□→·+−←↑↓⇧Cài đặt Chưa kết nối Dò lại Mật khẩu Hiện Ẩn Đang dò mạng nghe, chạm để dừng chuyển thành chữ… Không thấy sẵn sàng đã quay Thông tin máy Claude 0123456789:%".to_string();
+        let mut s = "‹›…•□→·+−←↑↓⇧Cài đặt Chưa kết nối Dò lại Mật khẩu Hiện Ẩn Đang dò mạng nghe, chạm để dừng chuyển thành chữ… Không thấy sẵn sàng đã quay Thông tin máy Claude Terminal phải thuộc một user thường 0123456789:%".to_string();
         for l in [Layer::Letters, Layer::Digits, Layer::Symbols] {
             s.extend(keys(l, Shift::Off, Some(true), (KEYS_Y, KEY_H)).into_iter().map(|k| k.1));
         }
@@ -1117,6 +1131,7 @@ mod tests {
             press_key(u, Target::PinOk);
         };
         let claude = |u: &mut Ui| open_app(u, App::Claude);
+        let at = |u: &Ui, i: usize| u.page == Page::Cli(i);
         claude(&mut u);
         digits(&mut u, "123"); // too short
         digits(&mut u, "1234");
@@ -1127,24 +1142,32 @@ mod tests {
         assert!(u.pin.is_set() && u.on_cli() && u.on_claude());
         tap(&mut u, 60.0, 70.0);
         claude(&mut u);
-        assert!(u.on_cli()); // the screen stayed on
+        assert!(at(&u, CLAUDE)); // the screen stayed on
+        tap(&mut u, 60.0, 70.0);
+        open_app(&mut u, App::Terminal); // one PIN for both
+        assert!(at(&u, SHELL) && u.on_claude());
         u.reset(); // it went dark
         assert!(u.on_home());
         claude(&mut u);
         digits(&mut u, "1111");
         assert!(!u.on_claude() && u.note.is_some());
         digits(&mut u, "1234");
-        assert!(u.on_cli());
+        assert!(at(&u, CLAUDE));
+        u.reset();
+        open_app(&mut u, App::Terminal);
+        assert!(!u.on_cli()); // it asks here too
+        digits(&mut u, "1234");
+        assert!(at(&u, SHELL)); // and opens what was tapped
         std::fs::remove_file(&file).unwrap();
     }
     #[test]
     fn the_terminal_page() {
         let mut u = ui(vec![], None, &[]);
         u.set_words(&Words::load());
-        u.open(Page::Cli);
+        u.open(Page::Cli(CLAUDE));
         // Every place on the page does one thing, with and without the keyboard
         for typing in [true, false] {
-            u.cli.typing = typing;
+            u.cli[CLAUDE].typing = typing;
             assert_eq!(u.target(60.0, 40.0), Target::Back);
             assert_eq!(u.target(550.0, 40.0), Target::Zoom(false));
             assert_eq!(u.target(650.0, 40.0), Target::Zoom(true));
@@ -1155,7 +1178,7 @@ mod tests {
             assert_eq!(u.target(700.0, y), Target::Special(cli::Key::Mic));
             assert_eq!(u.keys().is_empty(), !typing);
         }
-        u.cli.typing = true;
+        u.cli[CLAUDE].typing = true;
         let mut low = 0f32;
         for (t, _, r) in u.keys() {
             assert_eq!(u.target(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0), t);
@@ -1163,12 +1186,17 @@ mod tests {
         }
         assert_eq!(low, H);
         press_key(&mut u, Target::Vi);
-        assert!(!u.cli.ime.as_ref().unwrap().vi && u.chat.ime.as_ref().unwrap().vi);
+        assert!(!u.cli[CLAUDE].ime.as_ref().unwrap().vi && u.chat.ime.as_ref().unwrap().vi);
+        u.open(Page::Cli(SHELL)); // commands: without Telex, until it is asked for
+        assert!(!u.cli[SHELL].ime.as_ref().unwrap().vi && u.offers.is_empty());
+        press_key(&mut u, Target::Vi);
+        assert!(u.cli[SHELL].ime.as_ref().unwrap().vi && !u.cli[CLAUDE].ime.as_ref().unwrap().vi);
+        u.open(Page::Cli(CLAUDE));
         // A drag on the terminal is no tap; an arrow held down repeats, and lifting it does not count
         u.touch(Touch::Down(300.0, 300.0));
         u.touch(Touch::Move(300.0, 500.0));
         u.touch(Touch::Up(300.0, 500.0));
-        assert!(u.cli.typing);
+        assert!(u.cli[CLAUDE].typing);
         u.touch(Touch::Down(500.0, 826.0));
         assert!(u.repeating());
         u.touch(Touch::Up(500.0, 826.0));

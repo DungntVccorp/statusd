@@ -1,5 +1,6 @@
 //! The home screen: the time, Wi-Fi and the battery in a row on top, and the apps below in a grid.
 //! An app is an entry of APPS with a name and an icon here, and a page of its own that ui.rs opens (Target::App).
+//! Its first line is the first of the panel, also where the other pages have a margin above (Screen::show).
 //! Looking whether something changed starts no program, and nothing is drawn while nothing did.
 use crate::ui::{centered, gear, inside, line, round, shape, text, width, Rect, H, W};
 use crate::{clock, num, rd, Rgb, Screen, BAT, BG, GREEN, GREY, RED, WHITE};
@@ -10,31 +11,39 @@ use std::f32::consts::TAU;
 pub enum App {
     Settings,
     Claude,
+    Terminal,
 }
 
 /// In the order of the grid, row by row.
-pub const APPS: [App; 2] = [App::Settings, App::Claude];
+pub const APPS: [App; 3] = [App::Settings, App::Claude, App::Terminal];
 
 const COLUMNS: usize = 4;
 const ROWS: usize = 6;
 const SIDE: f32 = 24.0;
-const TOP: f32 = 150.0;
+const TOP: f32 = 122.0;
 const CELL: (f32, f32) = ((W - 2.0 * SIDE) / COLUMNS as f32, 184.0);
 const ICON: f32 = 124.0;
 const _: () = assert!(APPS.len() <= COLUMNS * ROWS && TOP + CELL.1 * ROWS as f32 <= H); // there is one page
 
 impl App {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             App::Settings => "Cài đặt",
             App::Claude => "Claude",
+            App::Terminal => "Terminal",
         }
+    }
+
+    /// It can do everything on this phone, so it opens with the PIN.
+    pub fn guarded(self) -> bool {
+        self != App::Settings
     }
 
     fn colour(self) -> Rgb {
         match self {
             App::Settings => (98, 98, 108),
             App::Claude => (217, 119, 87),
+            App::Terminal => (46, 50, 62),
         }
     }
 
@@ -48,6 +57,11 @@ impl App {
                     let far = if i % 2 == 0 { 42.0 } else { 35.0 };
                     line(sc, (x + 9.0 * c, y + 9.0 * s), (x + far * c, y + far * s), 7.0, (255, 244, 236));
                 }
+            }
+            App::Terminal => {
+                line(sc, (x - 34.0, y - 26.0), (x - 8.0, y), 9.0, GREEN);
+                line(sc, (x - 8.0, y), (x - 34.0, y + 26.0), 9.0, GREEN);
+                line(sc, (x + 4.0, y + 26.0), (x + 36.0, y + 26.0), 9.0, WHITE);
             }
         }
     }
@@ -81,23 +95,23 @@ impl Bar {
     }
 
     fn draw(&self, sc: &mut Screen, f: &FontVec) {
-        text(sc, f, 40.0, 66.0, 38.0, &self.time, WHITE);
+        text(sc, f, 40.0, 38.0, 38.0, &self.time, WHITE);
         let mut x = W - 40.0; // from the right
         if let Some((n, charging)) = self.battery {
             x -= 5.0;
-            round(sc, (x, 46.0, 5.0, 13.0), 2.0, GREY);
+            round(sc, (x, 18.0, 5.0, 13.0), 2.0, GREY);
             x -= 54.0;
-            round(sc, (x, 38.0, 52.0, 29.0), 8.0, GREY);
-            round(sc, (x + 3.0, 41.0, 46.0, 23.0), 5.5, BG);
+            round(sc, (x, 10.0, 52.0, 29.0), 8.0, GREY);
+            round(sc, (x + 3.0, 13.0, 46.0, 23.0), 5.5, BG);
             let c = if charging { GREEN } else if n <= 20 { RED } else { WHITE };
-            round(sc, (x + 6.0, 44.0, (40.0 * n as f32 / 100.0).max(4.0), 17.0), 2.0, c);
+            round(sc, (x + 6.0, 16.0, (40.0 * n as f32 / 100.0).max(4.0), 17.0), 2.0, c);
             let s = format!("{n}%");
             x -= 12.0 + width(f, 32.0, &s);
-            text(sc, f, x, 64.0, 32.0, &s, WHITE);
+            text(sc, f, x, 36.0, 32.0, &s, WHITE);
             x -= 24.0;
         }
         if self.wifi {
-            let (cx, cy) = (x - 22.0, 66.0);
+            let (cx, cy) = (x - 22.0, 38.0);
             // A dot and two arcs, a quarter of a ring each
             shape(sc, (cx - 23.0, cy - 33.0, 46.0, 34.0), WHITE, |x, y| {
                 let d = (x - cx).hypot(y - cy);

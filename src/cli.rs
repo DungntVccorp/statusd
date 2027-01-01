@@ -1,9 +1,9 @@
-//! The Claude Code page: the installed `claude` on a terminal, drawn as it is. Nothing here depends on what it shows,
-//! so it can be updated freely; only the dot on the home screen takes hints from its title and a hook.
+//! A page with a program on a terminal, drawn as it is: the installed `claude`, or a shell. Nothing here depends on what
+//! it shows, so it can be updated freely; only the dot on Claude's icon takes hints from its title and a hook.
 //! pty.rs runs it, ui.rs has the keyboard and the PIN.
 use crate::claude::{DIR, HOME, PATH};
 use crate::hear::{self, Hear};
-use crate::ime::Ime;
+use crate::ime::{Ime, Words};
 use crate::pty::{Event, Pty};
 use crate::ui::{centered, inside, microphone, round, scale, text, Rect, H, PANEL, PRESSED, W};
 use crate::{Rgb, Screen, BG, BLUE, GREEN, GREY, RED, WHITE, YELLOW};
@@ -14,6 +14,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb as Rgb8};
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -29,6 +30,54 @@ const HEAR: &str = "/usr/local/bin/hear"; // speech to text; STATUSD_HEAR says o
 const ASKS: &str = "/run/statusd/claude.ask";
 // Starts the installed claude as its user, with the token of /opt/work/.env; arguments go on to claude.
 const START: &str = "/opt/work/start_claude.command";
+
+/// What runs on the page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Program {
+    Claude,
+    Shell,
+}
+
+impl Program {
+    fn name(self) -> &'static str {
+        match self {
+            Program::Claude => "Claude Code",
+            Program::Shell => "Terminal",
+        }
+    }
+
+    fn command(self, ask_file: &str) -> Result<Command, String> {
+        let mut c = match self {
+            Program::Claude => {
+                let hook = format!(r#"{{"hooks":{{"PermissionRequest":[{{"hooks":[{{"type":"command","command":": > {ask_file}"}}]}}]}}}}"#);
+                let mut c = Command::new(std::env::var("STATUSD_CLAUDE").unwrap_or(START.into()));
+                c.args(["--settings", &hook]).env("HOME", HOME).env("SHELL", "/bin/sh").current_dir(DIR);
+                c
+            }
+            Program::Shell => {
+                let uid = fs::metadata(DIR).map_err(|e| format!("{DIR}: {e}"))?.uid();
+                let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+                shell(&user(&passwd, uid).ok_or(format!("{DIR} phải thuộc một user thường"))?)
+            }
+        };
+        c.env("PATH", PATH).env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("LANG", "C.UTF-8");
+        Ok(c)
+    }
+}
+
+/// The name of the user with this number, but not root.
+fn user(passwd: &str, uid: u32) -> Option<String> {
+    let of = |l: &str| Some((l.split(':').next()?.to_string(), l.split(':').nth(2)?.parse::<u32>().ok()?));
+    passwd.lines().filter_map(of).find(|u| u.1 == uid && uid != 0).map(|u| u.0)
+}
+
+/// The user's own shell in their home directory. Not a login shell: /etc/profile would set another PATH, without claude.
+fn shell(user: &str) -> Command {
+    let mut c = Command::new("su");
+    c.args(["-c", "cd; exec \"$SHELL\"", user]).current_dir("/"); // BusyBox takes options after the name for its own
+    c
+}
+
 const CELLS: [usize; 6] = [12, 13, 15, 16, 18, 20]; // cell widths: 60, 55, 48, 45, 40, 36 columns
 const TOP: f32 = 92.0; // below the header
 const ROW_H: f32 = 76.0; // Esc, Tab, ...
@@ -302,6 +351,7 @@ fn edit(old: &str, new: &str) -> Vec<u8> {
 }
 
 pub struct Cli {
+    program: Program,
     tell: Option<Tell>,
     run: u32, // events of older runs are ignored
     pty: Option<Pty>,
@@ -331,17 +381,25 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn new(file: &str) -> Cli {
+    pub fn new(program: Program, file: &str) -> Cli {
         let zoom = fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()).filter(|z| *z < CELLS.len()).unwrap_or(2);
-        let mut c = Cli { tell: None, run: 0, pty: None, model: Model::new(Size(48, 20)), face: Face::load(CELLS[zoom]), file: file.into(), zoom, ime: None,
+        let mut c = Cli { program, tell: None, run: 0, pty: None, model: Model::new(Size(48, 20)), face: None, file: file.into(), zoom, ime: None,
             sent: String::new(), ctrl: false, typing: true, visible: false, dragged: 0, silent: true, ended: None, working: false, asks: false, ask_file: ASKS.into(), unread: false,
             tell_heard: None, hear_run: 0, hear: None, level: None, reading: false, heard: String::new(), note: None };
         c.fit();
         c
     }
 
-    pub fn standard() -> Cli {
-        Cli::new(ZOOM)
+    /// The pages there are; CLAUDE and SHELL are their places.
+    pub fn all() -> [Cli; 2] {
+        [Cli::new(Program::Claude, ZOOM), Cli::new(Program::Shell, &format!("{ZOOM}.shell"))]
+    }
+
+    /// The word lists are loaded. Commands are no Vietnamese, so the shell starts without Telex.
+    pub fn set_words(&mut self, w: &Words) {
+        let mut i = Ime::new(w);
+        i.set_vi(self.program == Program::Claude);
+        self.ime = Some(i);
     }
 
     pub fn listen(&mut self, tell: Tell, heard: TellHeard) {
@@ -350,6 +408,9 @@ impl Cli {
 
     pub fn show(&mut self) {
         (self.visible, self.unread, self.ctrl) = (true, false, false);
+        if self.face.is_none() {
+            self.face = Face::load(CELLS[self.zoom]); // only now: a page that is never opened costs no memory
+        }
         if self.pty.is_none() {
             self.start();
         }
@@ -375,21 +436,20 @@ impl Cli {
 
     fn start(&mut self) {
         let Some(tell) = self.tell.clone() else { return };
-        let hook = format!(r#"{{"hooks":{{"PermissionRequest":[{{"hooks":[{{"type":"command","command":": > {}"}}]}}]}}}}"#, self.ask_file);
-        let mut c = Command::new(std::env::var("STATUSD_CLAUDE").unwrap_or(START.into()));
-        c.args(["--settings", &hook]).env("HOME", HOME).env("PATH", PATH).env("SHELL", "/bin/sh")
-            .env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("LANG", "C.UTF-8").current_dir(DIR);
         self.run += 1;
         let run = self.run;
-        let _ = fs::remove_file(&self.ask_file);
+        if self.program == Program::Claude {
+            let _ = fs::remove_file(&self.ask_file);
+        }
         self.deaf();
         let size = self.size();
         self.model = Model::new(Size(size.0, size.1));
         self.forget();
         (self.silent, self.working, self.asks, self.ended) = (true, false, false, None);
-        match Pty::start(c, (size.0 as u16, size.1 as u16), move |e| tell(run, e)) {
+        let start = |c| Pty::start(c, (size.0 as u16, size.1 as u16), move |e| tell(run, e)).map_err(|e| e.to_string());
+        match self.program.command(&self.ask_file).and_then(start) {
             Ok(p) => self.pty = Some(p),
-            Err(e) => self.ended = Some(e.to_string()),
+            Err(e) => self.ended = Some(e),
         }
     }
 
@@ -404,7 +464,7 @@ impl Cli {
                 self.write(answers);
                 let was = self.working;
                 // At rest the title starts with ✳, at work with a sign that moves
-                self.working = self.model.title.chars().next().is_some_and(|c| c != '✳' && !c.is_ascii());
+                self.working = self.program == Program::Claude && self.model.title.chars().next().is_some_and(|c| c != '✳' && !c.is_ascii());
                 if self.working && !was {
                     self.asks = false; // it got its answer
                 }
@@ -425,7 +485,7 @@ impl Cli {
             let answers = self.model.hear();
             self.write(answers);
         }
-        let new = self.pty.is_some() && fs::remove_file(&self.ask_file).is_ok();
+        let new = self.program == Program::Claude && self.pty.is_some() && fs::remove_file(&self.ask_file).is_ok();
         self.asks |= new;
         self.insert();
         new
@@ -602,7 +662,8 @@ impl Cli {
     /// something they wait, so they cannot answer.
     fn insert(&mut self) {
         // The file may be there before tick() saw it
-        if self.heard.is_empty() || self.asks || fs::exists(&self.ask_file).unwrap_or(true) {
+        let asks = || self.asks || (self.program == Program::Claude && fs::exists(&self.ask_file).unwrap_or(true));
+        if self.heard.is_empty() || asks() {
             return;
         }
         if let Some(i) = &mut self.ime {
@@ -718,7 +779,7 @@ impl Cli {
 
     /// Everything but the back button, the suggestions and the keyboard.
     pub fn draw(&mut self, sc: &mut Screen, f: &FontVec, held: Option<Key>) {
-        text(sc, f, 100.0, 46.0, 34.0, "Claude Code", WHITE);
+        text(sc, f, 100.0, 46.0, 34.0, self.program.name(), WHITE);
         let (t, c) = match self.status() {
             _ if self.level.is_some() => ("Đang nghe, chạm lại để dừng", RED),
             _ if self.hear.is_some() && self.reading => ("Đang chuyển thành chữ…", BLUE),
@@ -740,7 +801,7 @@ impl Cli {
         } else if let Some(why) = &self.ended {
             let r = (60.0, middle - 70.0, W - 120.0, 140.0);
             round(sc, r, 20.0, PANEL);
-            centered(sc, f, W / 2.0, middle - 10.0, 34.0, "Chạm để mở lại Claude Code", WHITE);
+            centered(sc, f, W / 2.0, middle - 10.0, 34.0, &format!("Chạm để mở lại {}", self.program.name()), WHITE);
             centered(sc, f, W / 2.0, middle + 36.0, 24.0, &crate::ui::fit(f, 24.0, why, W - 180.0), GREY);
         } else if self.silent {
             centered(sc, f, W / 2.0, middle, 34.0, "Đang khởi động…", GREY);
@@ -805,7 +866,6 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ime::Words;
     use std::sync::LazyLock;
 
     /// The rows of the terminal as text.
@@ -862,7 +922,7 @@ mod tests {
         static WORDS: LazyLock<Words> = LazyLock::new(Words::load);
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut c = Cli::new(&format!("{}/statusd-zoom-{}-{n}", std::env::temp_dir().display(), std::process::id()));
+        let mut c = Cli::new(Program::Claude, &format!("{}/statusd-zoom-{}-{n}", std::env::temp_dir().display(), std::process::id()));
         c.ime = Some(Ime::new(&WORDS));
         c.ask_file = format!("{}/statusd-ask-{}-{n}", std::env::temp_dir().display(), std::process::id());
         let (tx, rx) = mpsc::channel();
@@ -1037,7 +1097,7 @@ mod tests {
     }
     #[test]
     fn hints_from_the_title() {
-        let mut c = Cli::new("/nonexistent/zoom");
+        let mut c = Cli::new(Program::Claude, "/nonexistent/zoom");
         let title = |c: &mut Cli, t: &str| c.event(0, Event::Out(format!("\x1b]0;{t}\x07").into_bytes()));
         title(&mut c, "✳ Claude Code");
         assert_eq!(c.status().0, "Chạm để mở");
@@ -1058,6 +1118,38 @@ mod tests {
         assert!(c.ended.is_some() && c.pty.is_none());
     }
     #[test]
+    fn a_shell() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nbad\ntablet:x:1000:1000::/home/tablet:/bin/bash\n";
+        assert_eq!((user(passwd, 1000).as_deref(), user(passwd, 0), user(passwd, 7)), (Some("tablet"), None, None));
+        let mut c = Cli::new(Program::Shell, "/nonexistent/zoom");
+        c.ask_file = format!("{}/statusd-shell-ask-{}", std::env::temp_dir().display(), std::process::id());
+        let (tx, rx) = mpsc::channel();
+        c.pty = Some(Pty::start(shell("root"), (48, 20), move |e| tx.send((0, e)).is_ok()).unwrap());
+        // BusyBox's shell asks where the cursor is after each prompt and loses what is typed before the answer:
+        // wait until it has nothing more to say
+        let prompt = |c: &mut Cli, what: &str| {
+            until(c, &rx, what);
+            while let Ok((run, e)) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                c.event(run, e);
+            }
+        };
+        prompt(&mut c, "~ #");
+        typed(&mut c, "tty >&2 && echo $PWD-$((40+2))\n");
+        prompt(&mut c, "/root-42~ #");
+        // What Claude Code says with its title and its file means nothing here
+        c.event(0, Event::Out("\x1b]0;◐ việc\x07".into()));
+        fs::write(&c.ask_file, "").unwrap();
+        assert!(!c.tick() && fs::exists(&c.ask_file).unwrap());
+        assert_eq!(c.status().1, GREY);
+        fs::remove_file(&c.ask_file).unwrap();
+        typed(&mut c, "exit 3\n");
+        while c.ended.is_none() {
+            let (run, e) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            c.event(run, e);
+        }
+        assert!(c.pty.is_none() && c.ended.as_ref().unwrap().contains('3'));
+    }
+    #[test]
     fn zooming_and_the_keyboard_change_the_size() {
         let (mut c, _rx) = page();
         c.fit();
@@ -1068,7 +1160,7 @@ mod tests {
         assert_eq!((c.size(), c.model.term.columns()), ((45, 34), 45));
         (0..9).for_each(|_| c.zoom(false));
         assert_eq!(c.size().0, 60);
-        assert_eq!(Cli::new(&c.file).size().0, 60); // kept
+        assert_eq!(Cli::new(Program::Claude, &c.file).size().0, 60); // kept
         let mut sc = Screen { w: 720, h: 1280, stride: 2880, buf: vec![0; 2880 * 1280] };
         c.model.feed("\x1b[7m\x1b[1mẾ漢\x1b[0m ⏺".as_bytes());
         c.draw(&mut sc, &crate::ui::font().unwrap(), None);

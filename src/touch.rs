@@ -11,6 +11,17 @@ pub enum Touch {
     Up(f32, f32),
 }
 
+impl Touch {
+    /// The same on a page that starts there on the panel.
+    pub fn less(self, dx: f32, dy: f32) -> Touch {
+        match self {
+            Touch::Down(x, y) => Touch::Down(x - dx, y - dy),
+            Touch::Move(x, y) => Touch::Move(x - dx, y - dy),
+            Touch::Up(x, y) => Touch::Up(x - dx, y - dy),
+        }
+    }
+}
+
 const EV_SYN: u16 = 0;
 const EV_ABS: u16 = 3;
 const MT_SLOT: u16 = 0x2f;

@@ -2,7 +2,7 @@
 
 The screen of a phone that runs Linux as a small always-on server, drawn straight into `/dev/fb0`: a home screen with
 apps in a grid. For now these are Settings (Wi-Fi, a keyboard that types Vietnamese, and a page about the phone: network,
-CPU, RAM, disk, battery) and Claude Code behind a PIN. Written in Rust, one static aarch64 program for every phone.
+CPU, RAM, disk, battery) and, behind a PIN, Claude Code and a terminal. Written in Rust, one static aarch64 program for every phone.
 
 | Phone | `DEVICE` | System | State |
 |---|---|---|---|
@@ -46,7 +46,9 @@ password on stdin.
   `CLAUDE_CODE_OAUTH_TOKEN` from `/opt/work/.env` (`STATUSD_CLAUDE` names another program). Install Claude Code as that
   user, then copy `start_claude.command` to `/opt/work`, owned by that user, with the token in `.env` (mode 600).
   If that user has `doas` without a password, the PIN is what protects the phone from whoever holds it.
-- **The microphone key** there turns Vietnamese speech into text in Claude's input, on the phone itself: `hear/` records
+- **Terminal** opens a shell of that same user, with the same keyboard and the same PIN. Telex is off there until the key
+  *EN* turns it on. The shell goes on running when the page is left.
+- **The microphone key** there turns Vietnamese speech into text in the input of either, on the phone itself: `hear/` records
   with `arecord` and recognizes with [tinyasr](https://github.com/dkaraush/tinyasr) (12 s of speech took about 2 s on the n61). Without a sound card that records
   (`/proc/asound/pcm`) the key says "Máy này chưa có micro".
 
@@ -61,15 +63,15 @@ setup, outside this repository:
 | `wpa_supplicant` on `wlan0` with `-C /run/wpa_supplicant`, and `udhcpc` with its pid in `/run/udhcpc.wlan0.pid` | the Wi-Fi page; with NetworkManager or iwd in charge of `wlan0` it does not work |
 | `iw` | the network's name and signal on the information page |
 | `usb0` with a `/32` address (LAN) and a `/30` address (link to the host) | the network lines of the information page |
-| `/opt/work`, owned by the user who runs Claude Code | the Claude Code page |
+| `/opt/work`, owned by the user who runs Claude Code, not root | the Claude Code page and the terminal |
 
 Files of its own: `/usr/local/share/statusd` (typing tables, a font, the speech model), `/var/lib/statusd` (PIN, zoom,
 learned words), `/run/statusd` and `/var/log/statusd.log`.
 
 ## Another app
 
-Add it to `App` and `APPS` in `src/home.rs`, with its name, colour and sign. In `src/ui.rs` give it a page (`Page`) and say
-in `press` what `Target::App` opens.
+Add it to `App` and `APPS` in `src/home.rs`, with its name, colour and sign, and say in `open_app` in `src/ui.rs` which page it
+opens. A program for the terminal needs no page of its own: add it to `Program` and `Cli::all` in `src/cli.rs`.
 
 ## Another phone
 
