@@ -17,6 +17,9 @@ On a computer with Rust and the `aarch64-unknown-linux-musl` target (`rustup tar
 sh package.sh                  # out/statusd/: the program, speech to text, typing tables, services (--no-hear: without speech)
 ```
 
+Or take `statusd-aarch64.tar.gz`, the same directory, from the [releases](https://github.com/DungntVccorp/statusd/releases),
+or from a run of the [build](https://github.com/DungntVccorp/statusd/actions/workflows/build.yml) for the newest commit.
+
 Copy `out/statusd/` to the phone, then there, as root:
 
 ```sh
@@ -71,11 +74,14 @@ runs (as `main.rs` does for the battery) rather than asking which phone it is.
 sh test.sh                     # in an Alpine container: needs Docker and an x86_64 computer
 ```
 
+GitHub Actions (`.github/workflows/build.yml`) runs them and `package.sh` for every push and pull request. A tag `vX.Y.Z`
+also makes a release with the packed directory.
+
 ## Where it comes from, and its licence
 
 It started as `examples/n61-home-server/statusd` in Orchard, was ported to the Lotus S3, and came back with the pages
 added there. The history up to Orchard's commit 3baac89b is kept.
 
 GPL-3.0-or-later (`LICENSE`), because the keyboard uses the core of [Ngó Sen](https://github.com/ngosen/ngosen).
-`hear/` is a program of its own, Apache-2.0. The typing tables come from Ngó Sen's `data/`, with licences of their own
-next to them there.
+`hear/` is a program of its own, Apache-2.0. The typing tables come from Ngó Sen's `data/`, with licences of their own:
+`package.sh` puts them in `licenses/`.

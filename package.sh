@@ -20,13 +20,18 @@ mkdir -p "$out/data"
 cp "${CARGO_TARGET_DIR:-target}/$T/release/statusd" "$out/"
 # The typing tables, 14 MB, from the commit of Ngó Sen that Cargo.toml names
 rev=$(sed -n 's/^ngosen-bamboo.*rev = "\(.......\).*/\1/p' Cargo.toml)
+ngosen=$(echo "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/ngosen-*/"$rev")
+mkdir -p "$out/licenses/data"
+cp -R "$ngosen/LICENSES/." "$out/licenses/"
 for f in diacritics.names diacritics.timsen english-common.txt keep-words.txt; do
-    cp "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/ngosen-*/"$rev/data/$f" "$out/data/"
+    cp "$ngosen/data/$f" "$out/data/"
+    cp "$ngosen/data/$f.license" "$out/licenses/data/"
 done
 if [ -n "$hear" ]; then
     sh hear/get-tinyasr.sh "$PWD/$out/asr"
     (cd hear && cargo build --release --locked)
     cp "${CARGO_TARGET_DIR:-hear/target}/$T/release/hear" "$out/"
+    cp hear/tinyasr/LICENSE "$out/licenses/tinyasr.txt"
 fi
 cp -R install.sh start_claude.command LICENSE deploy "$out/"
 du -sh "$out"

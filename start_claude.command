@@ -4,7 +4,7 @@
 #     CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
 # Cách chạy:
 #   - Trên máy:   /opt/work/start_claude.command
-#   - Từ máy khác: ssh -t tablet@192.168.1.166 /opt/work/start_claude.command
+#   - Từ máy khác: ssh -t USER@ĐỊA_CHỈ_MÁY /opt/work/start_claude.command
 #   - Tham số thêm vào được chuyển nguyên cho claude (ví dụ: --continue).
 # Chạy bằng root cũng được: script tự chuyển sang chủ của thư mục này (user đã cài Claude).
 
